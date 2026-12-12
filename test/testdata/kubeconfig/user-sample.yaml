@@ -1,0 +1,25 @@
+# Hand-written user kubeconfig fixture (~/.kube/config) for M1 tests.
+apiVersion: v1
+kind: Config
+clusters:
+- name: user-cluster
+  cluster:
+    server: https://127.0.0.1:1
+    insecure-skip-tls-verify: true
+users:
+- name: user-user
+  user:
+    token: not-a-real-token
+contexts:
+- name: user-ctx
+  context:
+    cluster: user-cluster
+    user: user-user
+    namespace: default
+- name: user-ctx2
+  context:
+    cluster: user-cluster
+    user: user-user
+    namespace: kube-system
+current-context: user-ctx
+preferences: {}

@@ -33,13 +33,17 @@ func StripGlobalFlags(args []string) (GlobalFlags, []string, error) {
 		a := args[i]
 		switch {
 		case a == "--home" || a == "--log-level":
-			if i+1 >= len(args) || args[i+1] == "" {
+			val := ""
+			if i+1 < len(args) {
+				val = args[i+1]
+			}
+			if val == "" {
 				return g, nil, Exit(1, errors.Join(ErrMissingFlagValue, errors.New(a)))
 			}
 			if a == "--home" {
-				g.Home = args[i+1]
+				g.Home = val
 			} else {
-				g.LogLevel = args[i+1]
+				g.LogLevel = val
 			}
 			i += 2
 		case strings.HasPrefix(a, "--home="):

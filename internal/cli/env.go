@@ -37,7 +37,8 @@ func defaultShell(goos string) string {
 	return "bash"
 }
 
-// posixQuote single-quotes s for bash/zsh ('...' with ' -> '\'').
+// posixQuote single-quotes s for bash/zsh; an embedded quote is written
+// as quote, backslash, quote, quote.
 func posixQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -49,7 +50,7 @@ func fishQuote(s string) string {
 	return "'" + s + "'"
 }
 
-// psQuote single-quotes s for PowerShell (' -> '').
+// psQuote single-quotes s for PowerShell; an embedded quote is doubled.
 func psQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }

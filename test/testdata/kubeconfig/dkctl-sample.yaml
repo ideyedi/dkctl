@@ -1,0 +1,41 @@
+# Hand-written dkctl kubeconfig fixture (M1). It mimics what the M3
+# generator produces: dkctl- prefixed cluster/user entries and
+# <cluster>-ro/-rw contexts. The exec command is never run by the tests
+# that use this file (config subcommands only).
+apiVersion: v1
+kind: Config
+clusters:
+- name: dkctl-demo
+  cluster:
+    server: https://demo.example.eks.amazonaws.com
+    insecure-skip-tls-verify: true
+users:
+- name: dkctl-demo-ro
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: dkctl
+      args: [eks, token, --cluster-name, demo, --region, us-east-1, --profile, demo-ro]
+      interactiveMode: IfAvailable
+      provideClusterInfo: false
+- name: dkctl-demo-rw
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: dkctl
+      args: [eks, token, --cluster-name, demo, --region, us-east-1, --profile, demo-rw]
+      interactiveMode: IfAvailable
+      provideClusterInfo: false
+contexts:
+- name: demo-ro
+  context:
+    cluster: dkctl-demo
+    user: dkctl-demo-ro
+    namespace: default
+- name: demo-rw
+  context:
+    cluster: dkctl-demo
+    user: dkctl-demo-rw
+    namespace: default
+current-context: demo-ro
+preferences: {}

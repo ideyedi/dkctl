@@ -80,7 +80,7 @@ func ChainValue(p home.Paths, existing string) string {
 		if seen[c] {
 			return
 		}
-		if _, err := os.Stat(f); err != nil {
+		if _, err := os.Stat(f); err != nil { //nolint:gosec // KUBECONFIG entries are user-chosen paths
 			return
 		}
 		seen[c] = true
