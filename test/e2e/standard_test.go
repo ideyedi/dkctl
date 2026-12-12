@@ -31,7 +31,10 @@ func TestStandardE2EKindCatalog(t *testing.T) {
 	if err != nil {
 		t.Skip("git not found")
 	}
-	bin := testenv.BuildDkctl(t)
+	// The fixture commit is unsigned: turn verification off explicitly
+	// instead of relying on an empty embedded allowed_signers.
+	e.DisableSignatureVerification()
+	bin := dkctlBin(t)
 
 	kcfg, err := clientcmd.LoadFromFile(clusterKubeconfig)
 	if err != nil {
@@ -84,7 +87,7 @@ clusters:
 	} {
 		c := exec.Command(git, args...)
 		c.Dir = repo
-		c.Env = testenv.ToolEnv("HOME=" + e.Home)
+		c.Env = e.GitEnv()
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}

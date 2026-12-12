@@ -17,8 +17,6 @@ import (
 	"time"
 
 	"github.com/creack/pty"
-
-	"github.com/ideyedi/dkctl/test/testenv"
 )
 
 // lockedBuffer collects PTY output from a reader goroutine.
@@ -44,7 +42,7 @@ func (b *lockedBuffer) String() string {
 // checks that every k9s file landed under DKCTL_HOME (M2, 5.5.4, 9.4).
 func TestTUIE2ERunsAgainstCluster(t *testing.T) {
 	e := newClusterEnv(t)
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 
 	cmd := exec.Command(bin, "tui", "-c", "ns")
 	cmd.Env = e.Environ("TERM=xterm-256color", "COLORTERM=truecolor")

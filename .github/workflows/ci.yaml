@@ -104,6 +104,8 @@ jobs:
           cluster_name: dkctl-e2e
           install_only: true
       - name: e2e
+        env:
+          DKCTL_E2E_REQUIRE: "1" # a missing cluster fails instead of skipping
         run: go test -tags e2e -timeout 30m -v ./test/e2e/...
 
   snapshot:

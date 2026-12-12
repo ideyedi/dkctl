@@ -44,7 +44,7 @@ func eksSetup(t *testing.T) (*testenv.Env, string) {
 	testenv.WriteFile(t, e.AWSConfig, testenv.RepoFile(t, "test/testdata/aws/config"))
 	testenv.WriteFile(t, e.AWSCredentials, testenv.RepoFile(t, "test/testdata/aws/credentials"))
 	e.AssertUntouched()
-	return e, testenv.BuildDkctl(t)
+	return e, dkctlBin(t)
 }
 
 func eksTokenArgs(profile string, extra ...string) []string {
@@ -240,7 +240,11 @@ func eksRunPTY(t *testing.T, e *testenv.Env, bin string, args []string, input st
 	var mu sync.Mutex
 	var term bytes.Buffer
 	prompted := make(chan struct{})
+	// readerDone is closed when the PTY reader hits EOF/EIO, i.e. once
+	// everything the child wrote to the terminal has been read.
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		buf := make([]byte, 4096)
 		once := sync.Once{}
 		for {
@@ -273,10 +277,39 @@ func eksRunPTY(t *testing.T, e *testenv.Env, bin string, args []string, input st
 	} else if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	// Wait for the reader to drain the terminal: output written just
+	// before exit (debug lines, a leaked secret) must be inspected too.
+	select {
+	case <-readerDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("pty reader did not reach EOF after the process exited")
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	return testenv.Result{Stdout: out.String(), Stderr: term.String(), Code: code}, term.String()
+}
+
+// TestEKSRunPTYReadsAllOutput guards the PTY helper the secret-leak checks
+// rely on: everything written right before the process exits must be in
+// the returned terminal output.
+func TestEKSRunPTYReadsAllOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pty tests need a Unix pseudo-terminal")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found")
+	}
+	e := testenv.New(t)
+	script := `i=0; while [ $i -lt 3000 ]; do echo "line $i" >&2; i=$((i+1)); done; printf 'LAST-LINE' >&2`
+	r, tty := eksRunPTY(t, e, sh, []string{"-c", script}, "")
+	if r.Code != 0 {
+		t.Fatalf("exit %d", r.Code)
+	}
+	if !strings.Contains(tty, "line 2999\n") || !strings.HasSuffix(tty, "LAST-LINE") {
+		n := len(tty)
+		t.Fatalf("terminal output truncated (%d bytes), tail %q", n, tty[max(0, n-64):])
+	}
 }
 
 func TestEKSTokenMFAInteractiveAndNoSecretLeak(t *testing.T) {

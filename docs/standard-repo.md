@@ -155,7 +155,7 @@ git verify-commit HEAD
 sync는 이전에 받은 내용과 비교해 아래 변경을 `[보안 확인 필요]` 블록으로 사용자에게 보여 줍니다. 진행을 막지는 않습니다.
 
 - 클러스터의 `endpoint`, `certificateAuthorityData`, `accountId` 변경과 클러스터 추가
-- 플러그인과 핫키의 `command`/`args` 추가·변경
+- 플러그인과 핫키의 실행 항목(`command`, `args`, `pipes`, `inputs` 기본값, `background`, `confirm`, `dangerous`) 추가·변경
 
 이 변경을 포함한 커밋은 리뷰를 거치고 커밋 메시지에 이유를 적기를 권장합니다.
 

@@ -148,6 +148,9 @@ apply: current/ 무결성 확인 ─→ kubeconfig.Generate + Write ─→ k9scf
 
 - 이 파일이 비어 있는 빌드는 검증을 건너뛰고 경고를 출력합니다.
 - 테스트 바이너리(`-tags dkctltest`)에서만 `DKCTL_TEST_ALLOWED_SIGNERS`로 이 값을 바꿀 수 있습니다.
+  - 빈 파일을 가리키면 검증을 끕니다. 변수가 없으면 내장 파일을 씁니다.
+  - 그래서 sync 통합 테스트는 `-tags 'integration dkctltest'`로 실행합니다. 태그 없이 실행하면 이 테스트들은 건너뜁니다.
+- HEAD 커밋의 서명은 SSH 서명이어야 합니다. OpenPGP·X.509 서명이나 서명 없는 커밋은 종료 코드 14로 거부합니다. 사용자 gpg 키링으로 검증되는 일이 없도록 `verify-commit`에서 gpg 프로그램 경로를 모두 막습니다.
 
 **kubeconfig 생성**(`internal/kubeconfig`)은 dkctl 소유 항목만 다시 만듭니다.
 

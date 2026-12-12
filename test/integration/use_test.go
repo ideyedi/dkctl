@@ -6,6 +6,8 @@
 package integration
 
 import (
+	"bytes"
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -13,10 +15,13 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/ideyedi/dkctl/internal/eksauth/fakests"
+	"github.com/ideyedi/dkctl/internal/home"
+	"github.com/ideyedi/dkctl/internal/standard"
 	"github.com/ideyedi/dkctl/test/testenv"
 )
 
@@ -37,7 +42,10 @@ func useSetup(t *testing.T, userKubeconfig ...string) (*testenv.Env, string, str
 		testenv.WriteFile(t, e.UserKubeconfig, kc)
 	}
 	e.AssertUntouched()
-	bin := testenv.BuildDkctl(t)
+	// The fixture commits are unsigned: turn verification off explicitly
+	// instead of relying on an empty embedded allowed_signers.
+	e.DisableSignatureVerification()
+	bin := dkctlBin(t)
 
 	repo := filepath.Join(e.Root, "standard-repo")
 	src := filepath.Join(testenv.ModuleRoot(t), "test", "testdata", "standard-repo")
@@ -62,7 +70,7 @@ func useSetup(t *testing.T, userKubeconfig ...string) (*testenv.Env, string, str
 	} {
 		c := exec.Command(git, args...)
 		c.Dir = repo
-		c.Env = testenv.ToolEnv("HOME=" + e.Home)
+		c.Env = e.GitEnv()
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
@@ -148,6 +156,77 @@ func TestUseSwitchesContextsAndKeepsRWAcrossSync(t *testing.T) {
 	}
 	if r := e.Run(bin, "use", "nope"); r.Code != 1 || !strings.Contains(r.Stderr, "카탈로그에 없습니다") {
 		t.Fatalf("use nope: exit %d\n%s", r.Code, r.Combined())
+	}
+}
+
+// TestUseWaitsForStandardLock checks that `dkctl use` waits for a sync
+// holding standard/.lock instead of failing or writing the kubeconfig
+// concurrently (M4, 6.2.6).
+func TestUseWaitsForStandardLock(t *testing.T) {
+	e, bin, _ := useSetup(t)
+	kc := filepath.Join(e.DkctlHome, "kubeconfig")
+	l, err := standard.Lock(home.Paths{Root: e.DkctlHome}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked := true
+	defer func() {
+		if locked {
+			l.Unlock()
+		}
+	}()
+
+	type result struct {
+		res     testenv.Result
+		err     error
+		elapsed time.Duration
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		cmd := exec.Command(bin, "use", "beta")
+		cmd.Env = e.Environ()
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		err := cmd.Run()
+		r := result{res: testenv.Result{Stdout: out.String(), Stderr: errb.String()}, elapsed: time.Since(start)}
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			r.res.Code = ee.ExitCode()
+		} else {
+			r.err = err
+		}
+		done <- r
+	}()
+
+	const hold = 800 * time.Millisecond
+	select {
+	case r := <-done:
+		t.Fatalf("use returned while standard/.lock was held (after %v, exit %d, err %v)\n%s", r.elapsed, r.res.Code, r.err, r.res.Combined())
+	case <-time.After(hold):
+	}
+	if got := currentContext(t, kc); got != "alpha-ro" {
+		t.Fatalf("use changed current-context to %q while the lock was held", got)
+	}
+	l.Unlock()
+	locked = false
+
+	select {
+	case r := <-done:
+		if r.err != nil || r.res.Code != 0 {
+			t.Fatalf("use after unlock: exit %d, err %v\n%s", r.res.Code, r.err, r.res.Combined())
+		}
+		if r.elapsed < hold {
+			t.Fatalf("use finished after %v, before the lock was released", r.elapsed)
+		}
+		if !strings.Contains(r.res.Stdout, "현재 컨텍스트: beta-ro") {
+			t.Fatalf("unexpected stdout: %q", r.res.Stdout)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("use did not finish after the lock was released")
+	}
+	if got := currentContext(t, kc); got != "beta-ro" {
+		t.Fatalf("current-context = %q, want beta-ro", got)
 	}
 }
 

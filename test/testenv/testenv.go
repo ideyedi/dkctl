@@ -42,12 +42,17 @@ type Env struct {
 	// LocalAppData and AppData are the Windows profile directories.
 	LocalAppData string
 	AppData      string
+	// GitConfig is an empty file used as GIT_CONFIG_GLOBAL and
+	// GIT_CONFIG_SYSTEM, so no developer or system git config applies.
+	GitConfig string
 }
 
 // New sets up an isolated environment for t: DKCTL_HOME, HOME, USERPROFILE,
 // XDG_*, KUBECONFIG, AWS_CONFIG_FILE, AWS_SHARED_CREDENTIALS_FILE, and
-// related variables point at temporary paths or are cleared. Tests using it
-// must not run in parallel (t.Setenv).
+// related variables point at temporary paths or are cleared. AWS endpoint
+// overrides, DKCTL_TEST_ALLOWED_SIGNERS and inherited GIT_* variables are
+// removed, and git reads no global or system config. Tests using it must
+// not run in parallel (t.Setenv).
 func New(t *testing.T) *Env {
 	t.Helper()
 	root := t.TempDir()
@@ -111,7 +116,114 @@ func New(t *testing.T) *Env {
 	for k, v := range set {
 		t.Setenv(k, v)
 	}
+	// Variables that change endpoints or dkctltest behaviour are removed
+	// (not just emptied) so neither the SDK nor git sees them at all.
+	for _, k := range unsetVars {
+		unsetenv(t, k)
+	}
+	// git variables exported by hooks (GIT_DIR, GIT_INDEX_FILE, ...) or by
+	// the developer's shell would redirect test and dkctl git commands to
+	// another repository or config.
+	for _, kv := range os.Environ() {
+		if k, _, ok := strings.Cut(kv, "="); ok && isGitVar(k) {
+			unsetenv(t, k)
+		}
+	}
+	e.GitConfig = filepath.Join(root, "gitconfig-empty")
+	if err := os.WriteFile(e.GitConfig, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{
+		"GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_CONFIG_GLOBAL":   e.GitConfig,
+		"GIT_CONFIG_SYSTEM":   e.GitConfig,
+		"GIT_TERMINAL_PROMPT": "0",
+	} {
+		t.Setenv(k, v)
+	}
 	return e
+}
+
+// unsetVars are removed from the environment by New (spec 9.2): AWS
+// endpoint selection, which would move presigned token hosts or STS calls
+// away from the fixtures, and the dkctltest allowed_signers override.
+var unsetVars = []string{
+	"AWS_ENDPOINT_URL",
+	"AWS_ENDPOINT_URL_EKS",
+	"AWS_USE_FIPS_ENDPOINT",
+	"AWS_USE_DUALSTACK_ENDPOINT",
+	"AWS_STS_REGIONAL_ENDPOINTS",
+	"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
+	"AWS_CA_BUNDLE",
+	"AWS_ROLE_ARN",
+	"AWS_ROLE_SESSION_NAME",
+	"AWS_WEB_IDENTITY_TOKEN_FILE",
+	"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+	"AWS_CONTAINER_CREDENTIALS_FULL_URI",
+	"AWS_CONTAINER_AUTHORIZATION_TOKEN",
+	"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+	"DKCTL_TEST_ALLOWED_SIGNERS",
+}
+
+// isGitVar reports whether name is a git environment variable that tests
+// must not inherit. GIT_EXEC_PATH only locates git's own helpers.
+func isGitVar(name string) bool {
+	if runtime.GOOS == "windows" {
+		name = strings.ToUpper(name)
+	}
+	return strings.HasPrefix(name, "GIT_") && name != "GIT_EXEC_PATH"
+}
+
+// withoutGitVars returns env without the variables isGitVar matches.
+func withoutGitVars(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); ok && isGitVar(k) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// unsetenv removes k for the rest of the test; t.Setenv restores the
+// previous value afterwards.
+func unsetenv(t *testing.T, k string) {
+	t.Helper()
+	t.Setenv(k, "")
+	if err := os.Unsetenv(k); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// GitEnv returns the environment for git commands run by the test itself
+// (fixture repositories): the isolated environment without inherited git
+// variables, an empty global and system git config, a fixed identity and
+// no prompts, plus extra entries.
+func (e *Env) GitEnv(extra ...string) []string {
+	env := withoutGitVars(os.Environ())
+	env = append(env,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+e.GitConfig,
+		"GIT_CONFIG_SYSTEM="+e.GitConfig,
+		"GIT_AUTHOR_NAME=dkctl-test", "GIT_AUTHOR_EMAIL=dkctl-test@example.invalid",
+		"GIT_COMMITTER_NAME=dkctl-test", "GIT_COMMITTER_EMAIL=dkctl-test@example.invalid",
+		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C",
+	)
+	return append(env, extra...)
+}
+
+// DisableSignatureVerification points DKCTL_TEST_ALLOWED_SIGNERS at an
+// empty file: binaries and in-process code built with the dkctltest tag
+// then sync unsigned fixture commits with a warning, whatever the embedded
+// trust/allowed_signers holds (6.2.2 step 5).
+func (e *Env) DisableSignatureVerification() {
+	e.t.Helper()
+	p := filepath.Join(e.Root, "allowed_signers-empty")
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Setenv("DKCTL_TEST_ALLOWED_SIGNERS", p)
 }
 
 // Environ returns the current process environment plus extra KEY=VALUE
@@ -200,9 +312,11 @@ func ExeName(name string) string {
 }
 
 // ToolEnv returns the environment captured before tests modified it, for
-// running the Go toolchain.
+// running the Go toolchain and external tools such as kind. Inherited git
+// variables (GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_*, ... exported by git
+// hooks) are removed so tools never act on another repository.
 func ToolEnv(extra ...string) []string {
-	return append(append([]string{}, origEnv...), extra...)
+	return append(withoutGitVars(origEnv), extra...)
 }
 
 // CopyFile copies src to dst (mode 0700, parents created).

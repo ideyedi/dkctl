@@ -20,7 +20,7 @@ import (
 
 func TestKubectlE2EGetNodes(t *testing.T) {
 	e := newClusterEnv(t)
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 	r := e.Run(bin, "kubectl", "get", "nodes", "-o", "wide")
 	if r.Code != 0 || !strings.Contains(r.Stdout, "Ready") {
 		t.Fatalf("get nodes:\n%s", r.Combined())
@@ -38,7 +38,7 @@ func TestKubectlE2EGetNodes(t *testing.T) {
 
 func TestKubectlE2ECompletionResources(t *testing.T) {
 	e := newClusterEnv(t)
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 	r := e.Run(bin, "__complete", "kubectl", "get", "po")
 	if r.Code != 0 {
 		t.Fatalf("__complete:\n%s", r.Combined())
@@ -53,7 +53,7 @@ func TestKubectlE2ECompletionResources(t *testing.T) {
 
 func TestKubectlE2EApplyDelete(t *testing.T) {
 	e := newClusterEnv(t)
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 	ns := fmt.Sprintf("dkctl-e2e-%d", time.Now().UnixNano()%1_000_000)
 	manifest := filepath.Join(t.TempDir(), "m.yaml")
 	testenv.WriteFile(t, manifest, fmt.Sprintf(`apiVersion: v1

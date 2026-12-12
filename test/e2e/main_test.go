@@ -12,6 +12,8 @@
 //	DKCTL_E2E_KUBECONFIG  use this existing cluster kubeconfig instead of
 //	                      creating a kind cluster (never modified)
 //	DKCTL_E2E_KEEP=1      keep the kind cluster after the run
+//	DKCTL_E2E_REQUIRE=1   fail (instead of skipping every test) when no
+//	                      cluster can be set up; implied when CI is set
 package e2e
 
 import (
@@ -19,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +45,11 @@ func TestMain(m *testing.M) {
 func run(m *testing.M) int {
 	cleanup, err := setupCluster()
 	if err != nil {
+		if clusterRequired(os.Getenv) {
+			fmt.Fprintf(os.Stderr, "e2e: cluster unavailable and required (CI or DKCTL_E2E_REQUIRE=1): %v\n", err)
+			testenv.CleanupBuilds()
+			return 1
+		}
 		skipReason = err.Error()
 		fmt.Fprintf(os.Stderr, "e2e: cluster unavailable, tests will be skipped: %v\n", err)
 	}
@@ -51,6 +59,21 @@ func run(m *testing.M) int {
 	}
 	testenv.CleanupBuilds()
 	return code
+}
+
+// clusterRequired reports whether a missing e2e cluster is a failure
+// rather than a reason to skip: in CI (CI set to anything but false/0) or
+// with DKCTL_E2E_REQUIRE=1, so the kind e2e and TUI PTY gates (M2/M4)
+// cannot pass with zero tests executed.
+func clusterRequired(getenv func(string) string) bool {
+	if getenv("DKCTL_E2E_REQUIRE") == "1" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(getenv("CI"))) {
+	case "", "0", "false":
+		return false
+	}
+	return true
 }
 
 func setupCluster() (func(), error) {
@@ -131,4 +154,12 @@ func newClusterEnv(t *testing.T) *testenv.Env {
 	testenv.WriteFile(t, e.UserKubeconfig, string(b))
 	e.AssertUntouched()
 	return e
+}
+
+// dkctlBin returns the dkctl binary for e2e tests, built with the
+// dkctltest tag so DKCTL_TEST_ALLOWED_SIGNERS can turn off signature
+// verification for the unsigned fixture repositories (6.2.2 step 5).
+func dkctlBin(t *testing.T) string {
+	t.Helper()
+	return testenv.BuildDkctl(t, "dkctltest")
 }

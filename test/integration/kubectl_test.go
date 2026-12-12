@@ -77,7 +77,7 @@ func kcShimPath(e *testenv.Env) string {
 func TestKubectlPluginArgvExitCodeAndKubectlPath(t *testing.T) {
 	e := testenv.New(t)
 	e.AssertUntouched()
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 	kcInstallHelloPlugin(t)
 
 	for _, code := range []int{0, 3} {
@@ -114,7 +114,7 @@ func TestKubectlPluginArgvExitCodeAndKubectlPath(t *testing.T) {
 func TestKubectlArgv0Dispatch(t *testing.T) {
 	e := testenv.New(t)
 	e.AssertUntouched()
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 	dir := t.TempDir()
 	kubectl := filepath.Join(dir, testenv.ExeName("kubectl"))
 	if runtime.GOOS == "windows" {
@@ -141,7 +141,7 @@ func TestKubectlShimStaleWarning(t *testing.T) {
 	e := testenv.New(t)
 	e.AssertUntouched()
 	src := filepath.Join(t.TempDir(), testenv.ExeName("dkctl"))
-	testenv.CopyFile(t, testenv.BuildDkctl(t), src)
+	testenv.CopyFile(t, dkctlBin(t), src)
 	if r := e.Run(src, "shim", "install"); r.Code != 0 {
 		t.Fatalf("shim install:\n%s", r.Combined())
 	}
@@ -171,7 +171,7 @@ func TestKubectlShimStaleWarning(t *testing.T) {
 func TestKubectlCompletionDelegation(t *testing.T) {
 	e := testenv.New(t)
 	e.AssertUntouched()
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 	for _, cmd := range []string{"__complete", "__completeNoDesc"} {
 		r := e.Run(bin, cmd, "kubectl", "con")
 		if r.Code != 0 {
@@ -195,7 +195,7 @@ func TestKubectlCompletionDelegation(t *testing.T) {
 func TestKubectlGlobalFlagsBeforeKubectl(t *testing.T) {
 	e := testenv.New(t)
 	e.AssertUntouched()
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 	other := filepath.Join(t.TempDir(), "other home")
 
 	for _, args := range [][]string{
@@ -244,7 +244,7 @@ aliases:
         default: json
 `)
 	e.AssertUntouched()
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 
 	// Default flag: plain "version" behaves like "version --client" (no
 	// server contact, so no error from the unreachable user cluster).
@@ -287,7 +287,7 @@ func kcLoadKubeconfig(t *testing.T, path string) (current string, nsOf func(stri
 // kubectl config writes go to the dkctl kubeconfig, except edits of entries
 // defined in a user file (spec 5.5.3 table).
 func TestKubectlConfigWriteLocations(t *testing.T) {
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 
 	setup := func(t *testing.T, withDkctlKubeconfig bool) *testenv.Env {
 		e := testenv.New(t)
@@ -463,7 +463,7 @@ contexts:
 current-context: fake
 `, srv.URL))
 	e.AssertUntouched()
-	bin := testenv.BuildDkctl(t)
+	bin := dkctlBin(t)
 	r := e.Run(bin, "kubectl", "api-resources", "--request-timeout=10s")
 	if r.Code != 0 || !strings.Contains(r.Stdout, "pods") {
 		t.Fatalf("api-resources:\n%s", r.Combined())
