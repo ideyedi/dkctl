@@ -8,13 +8,14 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/ideyedi/dkctl/internal/home"
 	"github.com/ideyedi/dkctl/internal/tui"
 )
 
 func init() { register(newTUICmd) }
 
-// TUIHooks are installed by later wiring (standard config, EKS pre-auth).
-var TUIHooks func(app *App) tui.Hooks
+// tuiAutoApply is set by the standard-config wiring (6.3 step 2).
+var tuiAutoApply func(p home.Paths, k9sDir string) (bool, error)
 
 func newTUICmd(app *App) *cobra.Command {
 	return &cobra.Command{
@@ -39,9 +40,12 @@ dkctl 전용 플래그:
 			if err != nil {
 				return err
 			}
-			var hooks tui.Hooks
-			if TUIHooks != nil {
-				hooks = TUIHooks(app)
+			hooks := tui.Hooks{
+				EffectiveContext: effectiveContext,
+				PreAuth: func(p home.Paths, k9sArgs []string, name string) error {
+					return preAuth(p, app.ErrOut, chainFiles(p, k9sArgs), name)
+				},
+				AutoApply: tuiAutoApply,
 			}
 			hooks.Stderr = app.ErrOut
 			code := tui.Run(p, rest, hooks)

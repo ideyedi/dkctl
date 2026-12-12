@@ -44,10 +44,11 @@ type Hooks struct {
 	AutoApply func(p home.Paths, k9sDir string) (synced bool, err error)
 	// PreAuth obtains an EKS token for the effective context before k9s
 	// starts (interactive MFA/SSO prompts happen here).
-	PreAuth func(p home.Paths, context string) error
-	// EffectiveContext returns the effective context name: the --context
-	// argument if given, else the current-context of the KUBECONFIG chain.
-	EffectiveContext func(p home.Paths, override string) (name string, dkctlOwned, rw bool, err error)
+	PreAuth func(p home.Paths, k9sArgs []string, context string) error
+	// EffectiveContext returns the effective context: the --context argument
+	// if given, else the current-context of the KUBECONFIG chain (or of the
+	// --kubeconfig file in k9sArgs).
+	EffectiveContext func(p home.Paths, k9sArgs []string) (name string, dkctlOwned, rw bool, err error)
 	// Stderr receives notices.
 	Stderr io.Writer
 }
@@ -194,10 +195,10 @@ func Run(p home.Paths, rawArgs []string, h Hooks) int {
 	// 4) Pre-issue the EKS token for the effective context (interactive).
 	// 6) rw indicator.
 	if NeedsCluster(args) && h.EffectiveContext != nil {
-		name, owned, rw, err := h.EffectiveContext(p, ContextArg(args))
+		name, owned, rw, err := h.EffectiveContext(p, args)
 		if err == nil && owned {
 			if h.PreAuth != nil {
-				if err := h.PreAuth(p, name); err != nil {
+				if err := h.PreAuth(p, args, name); err != nil {
 					fmt.Fprintf(stderr, "오류: 컨텍스트 %q 인증에 실패했습니다: %v\n", name, err)
 					fmt.Fprintln(stderr, "다른 컨텍스트를 보려면 'dkctl tui --context <context>'로 지정하세요.")
 					return 1
