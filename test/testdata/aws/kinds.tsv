@@ -1,0 +1,16 @@
+# profile	kind	root	sso-login-args (| separated) or error
+sso-session-direct	sso	sso-session-direct	sso|login|--sso-session|corp
+sso-legacy	sso	sso-legacy	sso|login|--profile|sso-legacy
+role-from-sso	sso	sso-session-direct	sso|login|--sso-session|corp
+role-mfa	assume-role-mfa	static	-
+role-of-role-mfa	assume-role-mfa	static	-
+role-static	other	static	-
+static	other	static	-
+creds-only	other	creds-only	-
+process	other	process	-
+webid	other	webid	-
+self-ref	other	self-ref	-
+default	other	default	-
+cycle-a	error	-	ERR:chain
+broken-source	error	-	ERR:source:no-such-profile
+nope	error	-	ERR:missing:nope

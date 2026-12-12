@@ -1,0 +1,81 @@
+# Fake AWS shared config for dkctl tests. All values are examples; no real
+# accounts, keys or URLs.
+
+[default]
+region = us-east-1
+
+[sso-session corp]
+sso_start_url = https://example.awsapps.com/start
+sso_region = us-east-1
+sso_registration_scopes = sso:account:access
+
+# SSO via sso_session
+[profile sso-session-direct]
+sso_session = corp
+sso_account_id = 111122223333
+sso_role_name = ReadOnly
+region = ap-northeast-2
+
+# Legacy SSO (keys in the profile itself)
+[profile sso-legacy]
+sso_start_url = https://example.awsapps.com/start
+sso_region = us-east-1
+sso_account_id = 111122223333
+sso_role_name = ReadOnly
+
+# role assumed from an SSO profile
+[profile role-from-sso]
+role_arn = arn:aws:iam::111122223333:role/eks-ro
+source_profile = sso-session-direct
+duration_seconds = 3600
+
+# role + MFA from static keys
+[profile role-mfa]
+role_arn = arn:aws:iam::111122223333:role/eks-rw
+mfa_serial = arn:aws:iam::111122223333:mfa/example-user
+source_profile = static
+duration_seconds = 7200
+
+# role -> role + MFA
+[profile role-of-role-mfa]
+role_arn = arn:aws:iam::444455556666:role/eks-admin
+source_profile = role-mfa
+
+# role from static keys without MFA
+[profile role-static]
+role_arn = arn:aws:iam::111122223333:role/eks-ro
+source_profile = static
+
+# credential_process root
+[profile process]
+credential_process = /bin/false
+
+# web identity
+[profile webid]
+role_arn = arn:aws:iam::111122223333:role/ci
+web_identity_token_file = /tmp/does-not-exist
+
+# cycle
+[profile cycle-a]
+role_arn = arn:aws:iam::111122223333:role/a
+source_profile = cycle-b
+
+[profile cycle-b]
+role_arn = arn:aws:iam::111122223333:role/b
+source_profile = cycle-a
+
+# broken: missing source profile
+[profile broken-source]
+role_arn = arn:aws:iam::111122223333:role/x
+source_profile = no-such-profile
+
+# self-referencing source_profile with static keys in credentials file
+[profile self-ref]
+role_arn = arn:aws:iam::111122223333:role/self
+source_profile = self-ref
+
+# nested sub-properties must be ignored
+[profile with-services]
+region = eu-west-1
+s3 =
+  max_concurrent_requests = 10
