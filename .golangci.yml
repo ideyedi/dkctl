@@ -1,0 +1,25 @@
+version: "2"
+run:
+  timeout: 10m
+  build-tags: [integration, e2e]
+linters:
+  default: standard
+  enable:
+    - misspell
+    - bodyclose
+    - errorlint
+    - gosec
+  settings:
+    gosec:
+      excludes:
+        - G204 # subprocess with variable: git/aws/editor invocations are intentional
+        - G304 # file inclusion via variable: dkctl reads user-selected paths
+        - G301
+        - G306
+  exclusions:
+    presets: [comments, std-error-handling]
+    rules:
+      - path: _test\.go
+        linters: [gosec, errcheck]
+formatters:
+  enable: [gofmt, goimports]

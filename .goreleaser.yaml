@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 ideyedi
+#
+# Snapshot-only build configuration. dkctl is never released/uploaded:
+# run `goreleaser release --snapshot --clean` (locally or in CI).
+version: 2
+project_name: dkctl
+before:
+  hooks:
+    - go mod download
+builds:
+  - id: dkctl
+    main: ./cmd/dkctl
+    binary: dkctl
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w
+      - -X github.com/ideyedi/dkctl/internal/buildinfo.Version={{ .Version }}
+      - -X github.com/ideyedi/dkctl/internal/buildinfo.Commit={{ .Commit }}
+      - -X github.com/ideyedi/dkctl/internal/buildinfo.Date={{ .Date }}
+      - -X github.com/ideyedi/dkctl/internal/buildinfo.ConfigRepoURL={{ envOrDefault "DKCTL_CONFIG_REPO" "https://github.com/ideyedi/dkctl-config.git" }}
+      - -X github.com/ideyedi/dkctl/internal/buildinfo.DefaultConfigRef=stable
+      - -X github.com/ideyedi/dkctl/internal/buildinfo.KubectlVersion={{ envOrDefault "KUBECTL_VERSION" "v1.37.4" }}
+      - -X github.com/ideyedi/dkctl/internal/buildinfo.K9sVersion={{ envOrDefault "K9S_FORK_VERSION" "unknown" }}
+      - -X github.com/derailed/k9s/cmd.version={{ envOrDefault "K9S_FORK_VERSION" "unknown" }}
+      - -X github.com/derailed/k9s/cmd.commit={{ envOrDefault "K9S_FORK_COMMIT" "unknown" }}
+      - -X github.com/derailed/k9s/cmd.date={{ .Date }}
+      - -X k8s.io/component-base/version.gitVersion={{ envOrDefault "KUBECTL_VERSION" "v1.37.4" }}
+      - -X k8s.io/component-base/version.gitMajor=1
+      - -X k8s.io/component-base/version.gitMinor=37
+      - -X k8s.io/component-base/version.gitTreeState=clean
+      - -X k8s.io/component-base/version.buildDate={{ .Date }}
+      - -X k8s.io/client-go/pkg/version.gitVersion={{ envOrDefault "KUBECTL_VERSION" "v1.37.4" }}
+      - -X k8s.io/client-go/pkg/version.gitMajor=1
+      - -X k8s.io/client-go/pkg/version.gitMinor=37
+      - -X k8s.io/client-go/pkg/version.gitTreeState=clean
+      - -X k8s.io/client-go/pkg/version.buildDate={{ .Date }}
+checksum:
+  algorithm: sha256
+snapshot:
+  version_template: "{{ .Version }}-snapshot"
+release:
+  disable: true
