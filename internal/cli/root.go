@@ -104,6 +104,9 @@ func NewRootCommand(app *App) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if f := cmd.Flags().Lookup("home"); f != nil && f.Changed && app.homeFlag == "" {
+				return Exit(1, errors.Join(ErrMissingFlagValue, errors.New("--home")))
+			}
 			return app.applyGlobals()
 		},
 	}

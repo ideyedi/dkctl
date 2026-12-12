@@ -7,9 +7,11 @@ package home
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"k8s.io/client-go/util/homedir"
 )
@@ -51,7 +53,13 @@ func Resolve(flagValue string) (Paths, error) {
 	if err != nil {
 		return Paths{}, err
 	}
-	return Paths{Root: filepath.Clean(abs)}, nil
+	abs = filepath.Clean(abs)
+	// The dkctl kubeconfig is placed in a KUBECONFIG path list, so the home
+	// must not contain the list separator (':' on Unix, ';' on Windows).
+	if strings.ContainsRune(abs, os.PathListSeparator) {
+		return Paths{}, fmt.Errorf("dkctl 홈 경로에 %q 문자를 쓸 수 없습니다: %s", os.PathListSeparator, abs)
+	}
+	return Paths{Root: abs}, nil
 }
 
 // MustResolve is Resolve that falls back to a relative ".dkctl" on error.
@@ -103,6 +111,10 @@ func (p Paths) CacheDir() string { return p.join("cache") }
 
 // EKSCacheDir holds EKS token caches.
 func (p Paths) EKSCacheDir() string { return p.join("cache", "eks") }
+
+// KubeCacheDir is the embedded kubectl discovery/HTTP cache (KUBECACHEDIR),
+// kept under the dkctl home instead of ~/.kube/cache.
+func (p Paths) KubeCacheDir() string { return p.join("cache", "kube") }
 
 // AWSCacheDir holds MFA assume-role credential caches.
 func (p Paths) AWSCacheDir() string { return p.join("cache", "aws") }
