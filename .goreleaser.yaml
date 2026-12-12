@@ -50,6 +50,7 @@ archives:
       - LICENSE
       - NOTICE
       - README.md
+      - THIRD_PARTY_LICENSES/* # top-level NOTICES.txt, ALLOWLIST.txt ("**/*" alone skips them)
       - THIRD_PARTY_LICENSES/**/*
 checksum:
   algorithm: sha256

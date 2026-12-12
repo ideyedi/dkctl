@@ -25,6 +25,35 @@ case "${1:-}" in
 esac
 
 TARGETS=(linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64)
+
+# Explicit license allowlist (decided by the repository owner, spec 11.7).
+# These modules are excluded from `go-licenses check/save/report` because the
+# classifier cannot handle their license files; their license files are
+# copied into THIRD_PARTY_LICENSES/ by this script instead. Each entry pins
+# the exact version: a different version fails until it is reviewed again.
+# All of them are linked only through k9s internal/vul (anchore grype/syft).
+#
+#   module|version|license used by dkctl|reason
+ALLOWLIST=(
+  "github.com/spdx/tools-golang|v0.6.0-rc4|Apache-2.0|LICENSE.code offers Apache-2.0 OR GPL-2.0-or-later; dkctl elects Apache-2.0"
+  "github.com/deitch/magic|v1.0.0|Apache-2.0|LICENSE contains only the Apache-2.0 short notice (classifier: Unknown)"
+  "github.com/in-toto/attestation|v1.2.0|Apache-2.0|LICENSE contains only the Apache-2.0 short notice (classifier: Unknown)"
+  "github.com/xi2/xz|v0.0.0-20171230120015-48954b6210f8|public domain|LICENSE dedicates all files to the public domain; go-licenses check passes but save refuses the unknown type"
+)
+IGNORE_ARGS=()
+for entry in "${ALLOWLIST[@]}"; do
+  IFS='|' read -r mod ver _ _ <<<"$entry"
+  have="$(go list -m -f '{{.Version}}' "$mod" 2>/dev/null || true)"
+  if [[ -z $have ]]; then
+    echo "license allowlist: $mod is no longer in the module graph; remove it from ALLOWLIST" >&2
+    exit 1
+  fi
+  if [[ $have != "$ver" ]]; then
+    echo "license allowlist: $mod is $have but $ver was reviewed; review the new version's license and update ALLOWLIST" >&2
+    exit 1
+  fi
+  IGNORE_ARGS+=(--ignore "$mod")
+done
 PKG=./cmd/dkctl
 OUT=THIRD_PARTY_LICENSES
 
@@ -48,17 +77,17 @@ for t in "${TARGETS[@]}"; do
   os=${t%/*} arch=${t#*/}
   echo "== licenses: $os/$arch" >&2
   export GOOS=$os GOARCH=$arch
-  if ! go-licenses check "$PKG" --disallowed_types=forbidden,restricted 2>"$tmp/check-$os-$arch.log"; then
+  if ! go-licenses check "$PKG" "${IGNORE_ARGS[@]}" --disallowed_types=forbidden,restricted 2>"$tmp/check-$os-$arch.log"; then
     cat "$tmp/check-$os-$arch.log" >&2
     echo "go-licenses check failed for $os/$arch (see above). Report the dependency and its path (spec 11.7)." >&2
     exit 1
   fi
   [[ $check_only == 1 ]] && continue
-  go-licenses save "$PKG" --save_path "$tmp/save/${os}_${arch}" --force 2>"$tmp/save-$os-$arch.log" || {
+  go-licenses save "$PKG" "${IGNORE_ARGS[@]}" --save_path "$tmp/save/${os}_${arch}" --force 2>"$tmp/save-$os-$arch.log" || {
     cat "$tmp/save-$os-$arch.log" >&2
     exit 1
   }
-  go-licenses report "$PKG" >"$tmp/report-${os}_${arch}.csv" 2>>"$tmp/save-$os-$arch.log"
+  go-licenses report "$PKG" "${IGNORE_ARGS[@]}" >"$tmp/report-${os}_${arch}.csv" 2>>"$tmp/save-$os-$arch.log"
   "$tmp/collect-notices" collect -pkg "$PKG" -report "$tmp/report-${os}_${arch}.csv" -o "$tmp/notices-${os}_${arch}.json"
 done
 unset GOOS GOARCH
@@ -69,9 +98,35 @@ unset GOOS GOARCH
 # content (same module version in every target).
 stage="$tmp/out"
 mkdir -p "$stage"
+# go-licenses writes read-only files and directories; later targets must be
+# able to overwrite files copied from earlier ones.
+chmod -R u+w "$tmp/save"
 for d in "$tmp"/save/*/; do
   cp -R "$d". "$stage/"
 done
+# Allowlisted modules: copy their license/notice files and record why.
+{
+  echo "Modules excluded from automatic license classification (hack/licenses.sh ALLOWLIST)."
+  echo "Their license files are included below this directory under the module path."
+  echo
+  for entry in "${ALLOWLIST[@]}"; do
+    IFS='|' read -r mod ver lic why <<<"$entry"
+    dir="$(go list -m -f '{{.Dir}}' "$mod")"
+    mkdir -p "$stage/$mod"
+    found=0
+    for f in "$dir"/LICENSE* "$dir"/NOTICE* "$dir"/COPYING*; do
+      [[ -f $f ]] || continue
+      cp "$f" "$stage/$mod/"
+      found=1
+    done
+    if [[ $found == 0 ]]; then
+      echo "license allowlist: no license file found in $dir" >&2
+      exit 1
+    fi
+    echo "$mod $ver: $lic - $why"
+  done
+} >"$stage/ALLOWLIST.txt"
+
 "$tmp/collect-notices" render -o "$stage/NOTICES.txt" -reciprocal-out "$tmp/reciprocal.txt" "$tmp"/notices-*.json
 chmod -R u+w "$stage"
 
