@@ -201,7 +201,7 @@ views:
 
 	cfg := readDoc(t, filepath.Join(f.k9s, ConfigFile))
 	assertForced(t, cfg)
-	if get(cfg, "k9s", "refreshRate") != float64(5) {
+	if get(cfg, "k9s", "refreshRate") != 5 {
 		t.Errorf("override refreshRate lost: %v", cfg)
 	}
 	if get(cfg, "k9s", "ui", "headless") != true || get(cfg, "k9s", "ui", "logoless") != true {
@@ -210,7 +210,7 @@ views:
 	if get(cfg, "k9s", "ui", "skin") != "std-skin" {
 		t.Errorf("defaultSkin not applied: %v", get(cfg, "k9s", "ui"))
 	}
-	if get(cfg, "k9s", "logger", "tail") != float64(100) {
+	if get(cfg, "k9s", "logger", "tail") != 100 {
 		t.Errorf("standard key lost: %v", cfg)
 	}
 
@@ -840,4 +840,181 @@ plugins:
 			t.Errorf("%s (%s) fails k9s schema: %v\n%s", rel, kind, err, bb)
 		}
 	}
+}
+
+// caseInsensitive reports whether dir is on a case-insensitive file system
+// (the default on macOS and Windows).
+func caseInsensitive(t *testing.T, dir string) bool {
+	t.Helper()
+	write(t, dir, "CaseProbe", "x")
+	defer func() { _ = os.Remove(filepath.Join(dir, "CaseProbe")) }()
+	_, err := os.Stat(filepath.Join(dir, "caseprobe"))
+	return err == nil
+}
+
+func TestRenderCaseOnlyRenameKeepsFile(t *testing.T) {
+	f := newFixture(t)
+	if err := os.MkdirAll(f.k9s, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !caseInsensitive(t, f.k9s) {
+		t.Skip("case-sensitive file system")
+	}
+	write(t, f.std, "skins/Dark.yaml", "k9s:\n  body:\n    fgColor: red\n")
+	f.render(t)
+
+	// The standard renames the skin, same content.
+	if err := os.Rename(filepath.Join(f.std, "skins", "Dark.yaml"), filepath.Join(f.std, "skins", "tmp.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(f.std, "skins", "tmp.yaml"), filepath.Join(f.std, "skins", "dark.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	res := f.render(t)
+	if len(res.Removed) != 0 {
+		t.Errorf("Removed = %v", res.Removed)
+	}
+	if _, err := os.ReadFile(filepath.Join(f.k9s, "skins", "dark.yaml")); err != nil {
+		t.Fatalf("skin deleted: %v", err)
+	}
+	m, _ := LoadManifest(f.k9s)
+	if _, ok := m.Files["skins/dark.yaml"]; !ok || len(m.Files) != 2 {
+		t.Errorf("manifest = %v", m.Files)
+	}
+}
+
+func TestRenderCaseVariantOverrideRemovedKeepsStandard(t *testing.T) {
+	f := newFixture(t)
+	if err := os.MkdirAll(f.k9s, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !caseInsensitive(t, f.k9s) {
+		t.Skip("case-sensitive file system")
+	}
+	std := "k9s:\n  body:\n    fgColor: red\n"
+	write(t, f.std, "skins/Dark.yaml", std)
+	write(t, f.ovr, "skins/dark.yaml", "k9s:\n  body:\n    fgColor: orange\n")
+	f.render(t)
+	if err := os.Remove(filepath.Join(f.ovr, "skins", "dark.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	f.render(t)
+	bb, err := os.ReadFile(filepath.Join(f.k9s, "skins", "Dark.yaml"))
+	if err != nil {
+		t.Fatalf("standard skin deleted: %v", err)
+	}
+	if string(bb) != std {
+		t.Errorf("skin = %q", bb)
+	}
+}
+
+func TestRenderCaseVariantPartialEntryNotUndone(t *testing.T) {
+	f := newFixture(t)
+	if err := os.MkdirAll(f.k9s, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !caseInsensitive(t, f.k9s) {
+		t.Skip("case-sensitive file system")
+	}
+	f.render(t)
+	// The previous run recorded the rw config under another letter case.
+	m, _ := LoadManifest(f.k9s)
+	rel := "clusters/dkctl-alpha/alpha-rw/config.yaml"
+	e, ok := m.Partial[rel]
+	if !ok {
+		t.Fatalf("partial = %v", m.Partial)
+	}
+	delete(m.Partial, rel)
+	m.Partial["clusters/dkctl-alpha/ALPHA-rw/config.yaml"] = e
+	mb, _ := json.Marshal(m)
+	write(t, f.k9s, ManifestFile, string(mb))
+
+	f.render(t)
+	doc := readDoc(t, rwConfig(f))
+	if get(doc, "k9s", "skin") != "danger" {
+		t.Errorf("rw skin undone: %v", doc)
+	}
+}
+
+// TestRenderFailedRunLeavesNoOrphans: a render that fails before it can
+// record the new manifest must not leave files that a later render (the
+// sync rollback re-apply with the old inputs) does not know about.
+func TestRenderFailedRunLeavesNoOrphans(t *testing.T) {
+	t.Run("partial target invalid", func(t *testing.T) {
+		f := newFixture(t)
+		f.standard.K9s.RWSkin = ""
+		f.render(t)
+
+		// New standard: a plugin and an rw skin, but the rw context
+		// config.yaml is not a regular file.
+		write(t, f.std, "plugins/a.yaml", "plugins:\n  p:\n    shortCut: Shift-P\n    description: p\n    scopes: [all]\n    command: echo\n")
+		f.standard.K9s.RWSkin = "danger"
+		if err := os.MkdirAll(rwConfig(f), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Render(f.opts("linux")); err == nil {
+			t.Fatal("expected error")
+		}
+
+		// Rollback: the old inputs again.
+		if err := os.Remove(filepath.Join(f.std, "plugins", "a.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		f.standard.K9s.RWSkin = ""
+		f.render(t)
+		if exists(filepath.Join(f.k9s, PluginsFile)) {
+			t.Error("plugins.yaml of the rejected standard left behind")
+		}
+	})
+
+	t.Run("removal fails", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX permissions")
+		}
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		f := newFixture(t)
+		write(t, f.std, "skins/old.yaml", "k9s: {}\n")
+		f.render(t)
+
+		// New standard drops the skin and adds a plugin; removing the skin
+		// fails.
+		if err := os.Remove(filepath.Join(f.std, "skins", "old.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		write(t, f.std, "plugins/a.yaml", "plugins:\n  p:\n    shortCut: Shift-P\n    description: p\n    scopes: [all]\n    command: echo\n")
+		skins := filepath.Join(f.k9s, SkinsDir)
+		if err := os.Chmod(skins, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Render(f.opts("linux"))
+		if err := os.Chmod(skins, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !exists(filepath.Join(f.k9s, PluginsFile)) {
+			t.Fatal("test setup: plugins.yaml not written before the failure")
+		}
+		m, _ := LoadManifest(f.k9s)
+		if _, ok := m.Files[PluginsFile]; !ok {
+			t.Errorf("manifest after failure lacks plugins.yaml: %v", m.Files)
+		}
+
+		// Rollback: the old inputs again.
+		if err := os.Remove(filepath.Join(f.std, "plugins", "a.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		write(t, f.std, "skins/old.yaml", "k9s: {}\n")
+		res := f.render(t)
+		if exists(filepath.Join(f.k9s, PluginsFile)) {
+			t.Errorf("plugins.yaml of the rejected standard left behind: %+v", res)
+		}
+		m, _ = LoadManifest(f.k9s)
+		if _, ok := m.Files[PluginsFile]; ok {
+			t.Errorf("manifest still lists plugins.yaml: %v", m.Files)
+		}
+	})
 }

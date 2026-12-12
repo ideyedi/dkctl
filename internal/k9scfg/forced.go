@@ -11,8 +11,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"sigs.k8s.io/yaml"
-
 	"github.com/ideyedi/dkctl/internal/fsutil"
 	"github.com/ideyedi/dkctl/internal/home"
 )
@@ -61,14 +59,11 @@ func EnsureForcedConfig(dir string) error {
 	bb, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		if len(bb) > 0 {
-			if err := yaml.Unmarshal(bb, &doc); err != nil {
-				return fmt.Errorf("k9s 설정 파일을 읽을 수 없습니다(%s): %w", path, err)
-			}
-			if doc == nil {
-				doc = map[string]any{}
-			}
+		parsed, perr := parseMap(bb)
+		if perr != nil {
+			return fmt.Errorf("k9s 설정 파일을 읽을 수 없습니다(%s): %w", path, perr)
 		}
+		doc = parsed
 	case errors.Is(err, os.ErrNotExist):
 	default:
 		return err
@@ -76,7 +71,7 @@ func EnsureForcedConfig(dir string) error {
 	if !ApplyForcedKeys(doc) && err == nil {
 		return nil
 	}
-	out, err := yaml.Marshal(doc)
+	out, err := marshal(doc)
 	if err != nil {
 		return err
 	}

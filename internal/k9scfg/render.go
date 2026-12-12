@@ -4,7 +4,6 @@
 package k9scfg
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,8 +16,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-
-	"sigs.k8s.io/yaml"
 
 	"github.com/ideyedi/dkctl/internal/catalog"
 	"github.com/ideyedi/dkctl/internal/fsutil"
@@ -151,27 +148,59 @@ func Render(o RenderOptions) (*RenderResult, error) {
 		return nil, err
 	}
 
+	// Validate every target and prepare the partial edits before touching
+	// anything, so that a bad target fails the run with nothing written.
+	for _, rel := range sortedKeys(outputs) {
+		if err := safeTarget(o.K9sDir, rel); err != nil {
+			return nil, err
+		}
+	}
+	partials, err := planPartial(o, prev, res)
+	if err != nil {
+		return nil, err
+	}
+
 	next := &Manifest{
 		FormatVersion: ManifestFormatVersion,
 		Files:         map[string]ManagedFile{},
 		Partial:       map[string]PartialEntry{},
 	}
+	for rel, data := range outputs {
+		next.Files[rel] = ManagedFile{SHA256: sha(data)}
+	}
+	for _, p := range partials {
+		next.Partial[p.rel] = p.entry
+	}
+
+	// Write-ahead: record every file this run may create before creating it.
+	// If the run fails half-way, the next render (for example the rollback
+	// re-apply of sync) still knows about the new files and removes them.
+	if err := writeManifest(o.K9sDir, unionManifest(prev, next)); err != nil {
+		return nil, err
+	}
+
 	for _, rel := range sortedKeys(outputs) {
-		data := outputs[rel]
-		if err := safeTarget(o.K9sDir, rel); err != nil {
-			return nil, err
-		}
-		changed, err := fsutil.WriteFileAtomicIfChanged(filepath.Join(o.K9sDir, filepath.FromSlash(rel)), data, home.FilePerm)
+		changed, err := fsutil.WriteFileAtomicIfChanged(filepath.Join(o.K9sDir, filepath.FromSlash(rel)), outputs[rel], home.FilePerm)
 		if err != nil {
 			return nil, err
 		}
 		if changed {
 			res.Written = append(res.Written, rel)
 		}
-		next.Files[rel] = ManagedFile{SHA256: sha(data)}
 	}
 
-	if err := renderPartial(o, prev, next, res); err != nil {
+	for _, p := range partials {
+		if p.data == nil {
+			continue
+		}
+		if err := fsutil.WriteFileAtomic(p.full, p.data, home.FilePerm); err != nil {
+			return nil, err
+		}
+		res.Written = append(res.Written, p.rel)
+	}
+
+	live := liveEntries(next)
+	if err := undoPartial(o, prev, next, live, res); err != nil {
 		return nil, err
 	}
 
@@ -184,6 +213,9 @@ func Render(o RenderOptions) (*RenderResult, error) {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("관리 파일 목록의 항목을 삭제하지 않았습니다(%q): %v", rel, err))
 			continue
 		}
+		if sameAsLive(o.K9sDir, rel, live) {
+			continue // the same file as one written this run (case-insensitive file system)
+		}
 		err := os.Remove(filepath.Join(o.K9sDir, filepath.FromSlash(rel)))
 		switch {
 		case err == nil:
@@ -194,17 +226,83 @@ func Render(o RenderOptions) (*RenderResult, error) {
 		}
 	}
 
-	if len(next.Partial) == 0 {
-		next.Partial = nil
-	}
-	mb, err := json.MarshalIndent(next, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if _, err := fsutil.WriteFileAtomicIfChanged(filepath.Join(o.K9sDir, ManifestFile), append(mb, '\n'), home.FilePerm); err != nil {
+	if err := writeManifest(o.K9sDir, next); err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+// writeManifest persists m as <k9sDir>/.dkctl-managed.json.
+func writeManifest(k9sDir string, m *Manifest) error {
+	out := *m
+	if len(out.Partial) == 0 {
+		out.Partial = nil
+	}
+	mb, err := json.MarshalIndent(&out, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fsutil.WriteFileAtomicIfChanged(filepath.Join(k9sDir, ManifestFile), append(mb, '\n'), home.FilePerm)
+	return err
+}
+
+// unionManifest returns a manifest listing every entry of prev and next
+// (next wins for entries in both).
+func unionManifest(prev, next *Manifest) *Manifest {
+	u := &Manifest{
+		FormatVersion: ManifestFormatVersion,
+		Files:         make(map[string]ManagedFile, len(prev.Files)+len(next.Files)),
+		Partial:       make(map[string]PartialEntry, len(prev.Partial)+len(next.Partial)),
+	}
+	for k, v := range prev.Files {
+		u.Files[k] = v
+	}
+	for k, v := range next.Files {
+		u.Files[k] = v
+	}
+	for k, v := range prev.Partial {
+		u.Partial[k] = v
+	}
+	for k, v := range next.Partial {
+		u.Partial[k] = v
+	}
+	return u
+}
+
+// liveEntries lists every path (full or partial) managed after this run.
+func liveEntries(next *Manifest) []string {
+	live := make([]string, 0, len(next.Files)+len(next.Partial))
+	live = append(live, sortedKeys(next.Files)...)
+	live = append(live, sortedKeys(next.Partial)...)
+	return live
+}
+
+// sameAsLive reports whether the stale manifest entry rel names the same
+// file as one of the live entries. On case-insensitive file systems (macOS
+// APFS, Windows NTFS) skins/Dark.yaml and skins/dark.yaml are one file:
+// removing the stale spelling would delete the file just written.
+func sameAsLive(k9sDir, rel string, live []string) bool {
+	var st os.FileInfo
+	for _, l := range live {
+		if l == rel || !strings.EqualFold(l, rel) {
+			continue
+		}
+		if st == nil {
+			s, err := os.Lstat(filepath.Join(k9sDir, filepath.FromSlash(rel)))
+			if err != nil {
+				return false
+			}
+			st = s
+		}
+		ls, err := os.Lstat(filepath.Join(k9sDir, filepath.FromSlash(l)))
+		if err != nil {
+			continue
+		}
+		if os.SameFile(st, ls) {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadManifest reads <k9sDir>/.dkctl-managed.json. A missing manifest is
@@ -321,8 +419,7 @@ func buildOutputs(o RenderOptions) (map[string][]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			var probe any
-			if err := yaml.Unmarshal(bb, &probe); err != nil {
+			if err := validYAML(bb); err != nil {
 				return nil, fmt.Errorf("스킨 파일을 해석할 수 없습니다(%s): %w", filepath.Join(root, SkinsDir, name), err)
 			}
 			out[path.Join(SkinsDir, name)] = bb
@@ -369,47 +466,59 @@ func buildOutputs(o RenderOptions) (map[string][]byte, error) {
 	return out, nil
 }
 
-// renderPartial manages the skin key of rw contexts' config.yaml.
-func renderPartial(o RenderOptions, prev, next *Manifest, res *RenderResult) error {
+// partialEdit is a planned edit of the skin key of an rw context config.yaml.
+type partialEdit struct {
+	rel   string
+	full  string
+	data  []byte // new content; nil when the file already has the skin
+	entry PartialEntry
+}
+
+// planPartial prepares the skin key of rw contexts' config.yaml. It writes
+// nothing.
+func planPartial(o RenderOptions, prev *Manifest, res *RenderResult) ([]partialEdit, error) {
 	rwSkin := ""
 	if o.Standard != nil {
 		rwSkin = o.Standard.K9s.RWSkin
 	}
-	if rwSkin != "" && o.Catalog != nil {
-		for _, c := range o.Catalog.Clusters {
-			if !c.HasRW() {
-				continue
-			}
-			rel := path.Join(ContextDir(c.Name, kubeconfig.ContextName(c.Name, catalog.RW)), ConfigFile)
-			if err := safeTarget(o.K9sDir, rel); err != nil {
-				return err
-			}
-			full := filepath.Join(o.K9sDir, filepath.FromSlash(rel))
-			doc, exists, err := readTargetYAML(full)
-			if err != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("rw 컨텍스트 k9s 설정을 갱신하지 않았습니다(%s): %v", rel, err))
-				continue
-			}
-			created := !exists
-			if p, ok := prev.Partial[rel]; ok && p.Created {
-				created = true
-			}
-			if getString(doc, "k9s", "skin") != rwSkin {
-				setPath(doc, rwSkin, "k9s", "skin")
-				bb, err := marshal(doc)
-				if err != nil {
-					return err
-				}
-				if err := fsutil.WriteFileAtomic(full, bb, home.FilePerm); err != nil {
-					return err
-				}
-				res.Written = append(res.Written, rel)
-			}
-			next.Partial[rel] = PartialEntry{Key: contextSkinKey, Value: rwSkin, Created: created}
-		}
+	if rwSkin == "" || o.Catalog == nil {
+		return nil, nil
 	}
+	var out []partialEdit
+	for _, c := range o.Catalog.Clusters {
+		if !c.HasRW() {
+			continue
+		}
+		rel := path.Join(ContextDir(c.Name, kubeconfig.ContextName(c.Name, catalog.RW)), ConfigFile)
+		if err := safeTarget(o.K9sDir, rel); err != nil {
+			return nil, err
+		}
+		full := filepath.Join(o.K9sDir, filepath.FromSlash(rel))
+		doc, exists, err := readTargetYAML(full)
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("rw 컨텍스트 k9s 설정을 갱신하지 않았습니다(%s): %v", rel, err))
+			continue
+		}
+		created := !exists
+		if p, ok := prev.Partial[rel]; ok && p.Created {
+			created = true
+		}
+		e := partialEdit{rel: rel, full: full, entry: PartialEntry{Key: contextSkinKey, Value: rwSkin, Created: created}}
+		if getString(doc, "k9s", "skin") != rwSkin {
+			setPath(doc, rwSkin, "k9s", "skin")
+			bb, err := marshal(doc)
+			if err != nil {
+				return nil, err
+			}
+			e.data = bb
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
 
-	// Undo skin keys dkctl no longer manages.
+// undoPartial removes skin keys dkctl no longer manages.
+func undoPartial(o RenderOptions, prev, next *Manifest, live []string, res *RenderResult) error {
 	for _, rel := range sortedKeys(prev.Partial) {
 		if _, ok := next.Partial[rel]; ok {
 			continue
@@ -422,6 +531,9 @@ func renderPartial(o RenderOptions, prev, next *Manifest, res *RenderResult) err
 		if err := checkManagedPath(o.K9sDir, rel); err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("관리 파일 목록의 항목을 수정하지 않았습니다(%q): %v", rel, err))
 			continue
+		}
+		if sameAsLive(o.K9sDir, rel, live) {
+			continue // the same file as one managed this run (case-insensitive file system)
 		}
 		full := filepath.Join(o.K9sDir, filepath.FromSlash(rel))
 		doc, exists, err := readTargetYAML(full)
@@ -634,13 +746,6 @@ func setPath(doc map[string]any, value any, keys ...string) {
 	cur[keys[len(keys)-1]] = value
 }
 
-func marshal(doc map[string]any) ([]byte, error) {
-	if doc == nil {
-		doc = map[string]any{}
-	}
-	return yaml.Marshal(doc)
-}
-
 func sha(b []byte) string {
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
@@ -769,20 +874,6 @@ func readYAMLFile(root, rel string) (map[string]any, bool, error) {
 		return nil, false, fmt.Errorf("YAML을 해석할 수 없습니다(%s): %w", filepath.Join(root, filepath.FromSlash(rel)), err)
 	}
 	return doc, true, nil
-}
-
-func parseMap(bb []byte) (map[string]any, error) {
-	doc := map[string]any{}
-	if len(bytes.TrimSpace(bb)) == 0 {
-		return doc, nil
-	}
-	if err := yaml.Unmarshal(bb, &doc); err != nil {
-		return nil, err
-	}
-	if doc == nil {
-		doc = map[string]any{}
-	}
-	return doc, nil
 }
 
 // readTargetYAML reads a file inside the k9s dir (written by k9s).

@@ -8,9 +8,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"sigs.k8s.io/yaml"
+	"go.yaml.in/yaml/v3"
 )
 
+// readDoc parses a rendered file the way k9s does (yaml.v3).
 func readDoc(t *testing.T, path string) map[string]any {
 	t.Helper()
 	bb, err := os.ReadFile(path)
@@ -56,7 +57,7 @@ func TestEnsureForcedConfigOverridesAndPreserves(t *testing.T) {
 	doc := readDoc(t, p)
 	assertForced(t, doc)
 	k := doc["k9s"].(map[string]any)
-	if k["refreshRate"].(float64) != 5 || k["ui"].(map[string]any)["skin"] != "x" {
+	if k["refreshRate"] != 5 || k["ui"].(map[string]any)["skin"] != "x" {
 		t.Fatalf("other keys lost: %v", k)
 	}
 	if k["imageScans"].(map[string]any)["exclusions"] == nil {
