@@ -5,6 +5,7 @@ package standard
 
 import (
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -43,6 +44,43 @@ func TestGitEnv(t *testing.T) {
 	}
 }
 
+func TestGitBaseEnvStripsRepositoryVars(t *testing.T) {
+	in := []string{
+		"PATH=/usr/bin", "HOME=/h", "GIT_SSH_COMMAND=ssh -i k", "GIT_CONFIG_GLOBAL=/h/.gitconfig",
+		"GIT_DIR=/other/.git", "GIT_WORK_TREE=/other", "GIT_INDEX_FILE=/other/.git/index",
+		"GIT_OBJECT_DIRECTORY=/o", "GIT_ALTERNATE_OBJECT_DIRECTORIES=/a", "GIT_COMMON_DIR=/c",
+		"GIT_NAMESPACE=n", "GIT_PREFIX=p/", "GIT_CEILING_DIRECTORIES=/", "GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=x",
+		"git_dir=/win/.git",
+	}
+	got := gitBaseEnv(in)
+	want := []string{"PATH=/usr/bin", "HOME=/h", "GIT_SSH_COMMAND=ssh -i k", "GIT_CONFIG_GLOBAL=/h/.gitconfig",
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=x"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("gitBaseEnv = %q, want %q", got, want)
+	}
+}
+
+func TestGitCmdIgnoresInheritedGitDir(t *testing.T) {
+	gitBin, err := lookGit()
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	other := t.TempDir()
+	gitT(t, other, "init", "--quiet")
+	gitT(t, other, "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "other")
+	repo := t.TempDir()
+	gitT(t, repo, "init", "--quiet")
+	gitT(t, repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "mine")
+	want := gitT(t, repo, "rev-parse", "HEAD")
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	got, err := runGit(t.Context(), gitBin, gitCall{Dir: repo, Args: []string{"rev-parse", "--verify", "HEAD"}})
+	if err != nil || got != want {
+		t.Errorf("rev-parse in %s = %q, %v; want %q", repo, got, err, want)
+	}
+}
+
 func TestClassifyGit(t *testing.T) {
 	cases := []struct {
 		stderr string
@@ -63,6 +101,7 @@ func TestClassifyGit(t *testing.T) {
 		{"fatal: couldn't find remote ref refs/heads/nope", false, failRef},
 		{"error: Server does not allow request for unadvertised object 0123", false, failRef},
 		{"fatal: reference is not a tree: 0123", false, failRef},
+		{"fatal: unable to read tree (1111111111111111111111111111111111111111)", false, failRef},
 		{"error: pathspec '0123' did not match any file(s) known to git", false, failRef},
 		{"fatal: '/nope' does not appear to be a git repository", false, failOther},
 		{"something unexpected", false, failOther},

@@ -18,6 +18,7 @@ import (
 	"github.com/ideyedi/dkctl/internal/catalog"
 	"github.com/ideyedi/dkctl/internal/fsutil"
 	"github.com/ideyedi/dkctl/internal/home"
+	"github.com/ideyedi/dkctl/internal/kubeconfig"
 	"github.com/ideyedi/dkctl/internal/userconfig"
 )
 
@@ -266,6 +267,12 @@ func doSync(ctx context.Context, p home.Paths, opts SyncOptions, prev *string) (
 		backup = filepath.Join(stdDir, fmt.Sprintf("%s%d", oldPrefix, nowFunc().UnixNano()))
 	}
 	current := p.StandardCurrent()
+	// Without a previous standard there is nothing to re-apply on failure:
+	// remember the kubeconfig and whether the k9s directory existed so a
+	// failed first sync can put them back.
+	prevKube, kubeErr := os.ReadFile(p.Kubeconfig())
+	_, k9sErr := os.Lstat(p.K9sDir())
+	k9sExisted := !errors.Is(k9sErr, os.ErrNotExist)
 	hadOld, err := fsutil.SwapDir(current, staging, backup)
 	if err != nil {
 		return nil, newError(ExitGeneric, err, "표준 설정 교체 실패: %v", err)
@@ -276,6 +283,9 @@ func doSync(ctx context.Context, p home.Paths, opts SyncOptions, prev *string) (
 			return newError(ExitGeneric, cause, "%s\n새 설정 제거 실패: %v. 'dkctl config apply'를 다시 실행하세요.", msg, err)
 		}
 		if !hadOld {
+			if err := restoreFirstSync(p, prevKube, kubeErr, k9sExisted); err != nil {
+				return newError(ExitGeneric, cause, "%s\n이전 kubeconfig/k9s 설정 복원 실패: %v", msg, err)
+			}
 			return newError(ExitGeneric, cause, "%s", msg)
 		}
 		if err := fsutil.Rename(backup, current); err != nil {
@@ -335,6 +345,32 @@ func doSync(ctx context.Context, p home.Paths, opts SyncOptions, prev *string) (
 	}
 	fmt.Fprintf(opts.Stdout, "표준 설정 동기화 완료: %s @ %s (클러스터 %d개)\n", shownRef, short(commit), res.Clusters)
 	return res, nil
+}
+
+// restoreFirstSync undoes what a failed apply of a first sync (no previous
+// standard) wrote: the dkctl kubeconfig gets its previous content back (or
+// is removed when there was none) and a k9s directory that did not exist
+// before is removed. kubeErr is the error of reading the kubeconfig before
+// the apply: a file that could not be read for another reason than not
+// existing is left as is.
+func restoreFirstSync(p home.Paths, prevKube []byte, kubeErr error, k9sExisted bool) error {
+	var errs []error
+	switch {
+	case kubeErr == nil:
+		if err := kubeconfig.Write(p.Kubeconfig(), prevKube); err != nil {
+			errs = append(errs, err)
+		}
+	case errors.Is(kubeErr, os.ErrNotExist):
+		if err := kubeconfig.Remove(p.Kubeconfig()); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if !k9sExisted {
+		if err := os.RemoveAll(p.K9sDir()); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // normalizeRepo makes an existing local path absolute (git runs some
@@ -399,6 +435,11 @@ func fetchInto(ctx context.Context, gitBin, repo, ref string, kind RefKind, stag
 	if _, err := runGit(ctx, gitBin, gitCall{Args: []string{"clone", "--no-checkout"}, Pos: []string{repo, staging}, Timeout: gitNetworkTimeout}); err != nil {
 		return fail(err)
 	}
+	// A commit missing from the full clone (or a SHA of the other object
+	// format) is "ref 없음"; checkout's wording for it varies by git version.
+	if _, err := runGit(ctx, gitBin, gitCall{Dir: staging, Args: []string{"rev-parse", "--verify", "--quiet"}, Pos: []string{ref + "^{commit}"}, EndOfOptions: true}); err != nil {
+		return newError(ExitRefMissing, err, "ref '%s'를 찾을 수 없습니다.", ref)
+	}
 	if _, err := runGit(ctx, gitBin, gitCall{Dir: staging, Args: []string{"checkout", "--quiet", "--detach"}, Pos: []string{ref}, EndOfOptions: true}); err != nil {
 		return fail(err)
 	}
@@ -449,24 +490,39 @@ func verifySignature(ctx context.Context, gitBin, dir, commit string, stderr io.
 	if err := checkSigningGit(ctx, gitBin); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp("", "dkctl-allowed-signers-*")
+	// git verify-commit picks the verifier from the signature itself, not
+	// from gpg.format: an OpenPGP or X.509 signature would be checked
+	// against the user's gpg/gpgsm keyring instead of allowed_signers.
+	// Require an SSH signature, and make the other verifiers fail anyway.
+	raw, err := runGit(ctx, gitBin, gitCall{Dir: dir, Args: []string{"cat-file", "commit", "HEAD"}})
+	if err != nil {
+		return newError(ExitSignature, err, "표준 설정 서명 검증 실패: 커밋 %s", commit)
+	}
+	if kind := commitSignatureKind(raw); kind != sigSSH {
+		fmt.Fprintln(stderr, kind.message())
+		return newError(ExitSignature, nil, "표준 설정 서명 검증 실패: 커밋 %s", commit)
+	}
+	tmp, err := os.MkdirTemp("", "dkctl-verify-*")
 	if err != nil {
 		return err
 	}
-	name := f.Name()
-	defer os.Remove(name)
-	if _, err := f.Write(signers); err != nil {
-		_ = f.Close()
+	defer os.RemoveAll(tmp)
+	name := filepath.Join(tmp, "allowed_signers")
+	if err := os.WriteFile(name, signers, 0o600); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
+	noProgram := filepath.Join(tmp, "no-such-program")
 	_, err = runGit(ctx, gitBin, gitCall{
-		Dir:    dir,
-		Config: []string{"gpg.format=ssh", "gpg.ssh.allowedSignersFile=" + name},
-		Args:   []string{"verify-commit"},
-		Pos:    []string{"HEAD"},
+		Dir: dir,
+		Config: []string{
+			"gpg.format=ssh",
+			"gpg.ssh.allowedSignersFile=" + name,
+			"gpg.program=" + noProgram,
+			"gpg.openpgp.program=" + noProgram,
+			"gpg.x509.program=" + noProgram,
+		},
+		Args: []string{"verify-commit"},
+		Pos:  []string{"HEAD"},
 	})
 	if err != nil {
 		var ge *gitError
@@ -478,6 +534,47 @@ func verifySignature(ctx context.Context, gitBin, dir, commit string, stderr io.
 		return newError(ExitSignature, err, "표준 설정 서명 검증 실패: 커밋 %s", commit)
 	}
 	return nil
+}
+
+// sigKind is the kind of signature found on a commit object.
+type sigKind int
+
+const (
+	sigNone  sigKind = iota // no signature header
+	sigSSH                  // every signature header is an SSH signature
+	sigOther                // an OpenPGP, X.509 or unknown signature
+)
+
+func (k sigKind) message() string {
+	if k == sigNone {
+		return "커밋에 서명이 없습니다."
+	}
+	return "커밋 서명이 SSH 서명이 아닙니다(OpenPGP/X.509 서명은 허용하지 않습니다)."
+}
+
+// sshSignatureArmor starts an SSH signature (ssh-keygen -Y sign).
+const sshSignatureArmor = "-----BEGIN SSH SIGNATURE-----"
+
+// commitSignatureKind inspects the headers of a raw commit object (`git
+// cat-file commit` output): every gpgsig/gpgsig-sha256 header must hold an
+// SSH signature.
+func commitSignatureKind(raw string) sigKind {
+	header, _, _ := strings.Cut(strings.ReplaceAll(raw, "\r\n", "\n"), "\n\n")
+	kind := sigNone
+	for _, line := range strings.Split(header, "\n") {
+		if strings.HasPrefix(line, " ") {
+			continue // continuation of a multi-line header
+		}
+		name, value, _ := strings.Cut(line, " ")
+		if name != "gpgsig" && name != "gpgsig-sha256" {
+			continue
+		}
+		if strings.TrimSpace(value) != sshSignatureArmor {
+			return sigOther
+		}
+		kind = sigSSH
+	}
+	return kind
 }
 
 // checkSigningGit fails when git is older than 2.34 (SSH signatures).

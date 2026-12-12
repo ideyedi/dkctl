@@ -70,6 +70,11 @@ type Input struct {
 	// UserContexts are the context names defined in the user's KUBECONFIG
 	// files (excluding the dkctl kubeconfig).
 	UserContexts map[string]bool
+	// UserContextsUnknown is set when some user kubeconfig files could not
+	// be read, so UserContexts may be incomplete. A non-empty
+	// current-context that is not a dkctl kubeconfig context is then kept
+	// instead of being reset (it may name a context of the unreadable file).
+	UserContextsUnknown bool
 }
 
 // Result is the generated kubeconfig.
@@ -210,11 +215,13 @@ func Generate(in Input) (*Result, error) {
 	}
 
 	// current-context: keep it when it names a context of the dkctl
-	// kubeconfig or of the user files (rw included); otherwise reset it to
-	// the first cluster's ro context.
+	// kubeconfig or of the user files (rw included), or when the user files
+	// could not all be read; otherwise reset it to the first cluster's ro
+	// context.
 	cur := cfg.CurrentContext
 	_, inDkctl := cfg.Contexts[cur]
-	if cur == "" || (!inDkctl && !in.UserContexts[cur]) {
+	_, wasDkctl := oldNS[cur] // a dkctl context this run removed
+	if cur == "" || (!inDkctl && (wasDkctl || (!in.UserContexts[cur] && !in.UserContextsUnknown))) {
 		next := ""
 		if len(clusters) > 0 {
 			next = ContextName(clusters[0].Name, catalog.RO)
@@ -325,7 +332,9 @@ func lock(path string) (func(), error) {
 }
 
 // Write writes data to path under the client-go kubeconfig lock, atomically
-// and with 0600 permissions.
+// and with 0600 permissions. It replaces the file without looking at it;
+// a read-modify-write must use Update so a concurrent `kubectl config`
+// change is not lost.
 func Write(path string, data []byte) error {
 	unlock, err := lock(path)
 	if err != nil {
@@ -333,6 +342,48 @@ func Write(path string, data []byte) error {
 	}
 	defer unlock()
 	return fsutil.WriteFileAtomic(path, data, home.FilePerm)
+}
+
+// Update is a read-modify-write of the kubeconfig at path under the
+// client-go "<file>.lock" lock, which is held from the read to the atomic
+// write (client-go ModifyConfig re-reads its destination under the same
+// lock). fn receives the current content (nil when the file does not
+// exist) and returns the new content; when fn returns an error nothing is
+// written and that error is returned. Every dkctl change derived from the
+// existing file (Apply, `dkctl use`/current-context switches) should go
+// through Update rather than a separate read and Write.
+func Update(path string, fn func(existing []byte) ([]byte, error)) error {
+	unlock, err := lock(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	existing, err := os.ReadFile(path) //nolint:gosec // G304: the dkctl kubeconfig path
+	if errors.Is(err, os.ErrNotExist) {
+		existing, err = nil, nil
+	}
+	if err != nil {
+		return err
+	}
+	data, err := fn(existing)
+	if err != nil {
+		return err
+	}
+	return fsutil.WriteFileAtomic(path, data, home.FilePerm)
+}
+
+// Remove deletes the kubeconfig at path under the client-go lock. A
+// missing file is not an error.
+func Remove(path string) error {
+	unlock, err := lock(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // LoadMerged loads and merges the kubeconfig files in precedence order
@@ -349,17 +400,19 @@ func LoadMerged(files []string) (*clientcmdapi.Config, error) {
 	return rules.Load()
 }
 
-// ContextNames returns the context names defined in files.
+// ContextNames returns the context names defined in files. When some
+// files cannot be loaded, the names from the files that could are still
+// returned (never nil) together with the error, so callers can tell that
+// the set may be incomplete.
 func ContextNames(files []string) (map[string]bool, error) {
 	cfg, err := LoadMerged(files)
-	if err != nil {
-		return nil, err
+	out := map[string]bool{}
+	if cfg != nil {
+		for n := range cfg.Contexts {
+			out[n] = true
+		}
 	}
-	out := make(map[string]bool, len(cfg.Contexts))
-	for n := range cfg.Contexts {
-		out[n] = true
-	}
-	return out, nil
+	return out, err
 }
 
 // Active describes the context a command will use.

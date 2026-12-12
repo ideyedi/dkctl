@@ -10,8 +10,10 @@ import (
 
 // urlPattern matches scheme://[userinfo@]rest[?query][#fragment] inside
 // arbitrary text. The match stops at whitespace and quotes so URLs quoted in
-// git messages ('https://...') are handled.
-var urlPattern = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^/\s'"<>@]*@)?([^\s'"<>?#]*)(\?[^\s'"<>#]*)?(#[^\s'"<>]*)?`)
+// git messages ('https://...') are handled. The userinfo group is greedy
+// within the authority so it extends to the last '@' before the path (an
+// unencoded '@' in a password must not leak the rest of it).
+var urlPattern = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^/\s'"<>?#]*@)?([^\s'"<>?#]*)(\?[^\s'"<>#]*)?(#[^\s'"<>]*)?`)
 
 // RedactURL replaces the userinfo of every URL in s with *** and removes
 // query strings and fragments (spec 12.4). Text without a URL, such as a

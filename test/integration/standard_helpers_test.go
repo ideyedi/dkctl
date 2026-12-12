@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 ideyedi
 
-//go:build integration
+//go:build integration && dkctltest
 
 package integration
 
@@ -146,14 +146,22 @@ func editFile(t *testing.T, path, old, repl string) {
 	}
 }
 
-// stdEnv prepares an isolated environment with the 9.4 untouched check and
-// a fixed exec path for generated kubeconfigs.
+// stdEnv prepares an isolated environment with the 9.4 untouched check, a
+// fixed exec path for generated kubeconfigs and signature verification
+// switched off (the fixture commits are unsigned): DKCTL_TEST_ALLOWED_SIGNERS
+// points at an empty file, so the tests do not depend on the embedded
+// trust/allowed_signers. Tests that verify signatures set it again.
 func stdEnv(t *testing.T) (*testenv.Env, home.Paths) {
 	t.Helper()
 	requireGit(t)
 	e := testenv.New(t)
 	e.AssertUntouched()
 	t.Setenv("DKCTL_EXTRA_ENDPOINT_HOSTS", "")
+	noSigners := filepath.Join(t.TempDir(), "allowed_signers-empty")
+	if err := os.WriteFile(noSigners, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(standard.EnvTestAllowedSigners, noSigners)
 	prev := kubeconfig.ExecutableFunc
 	exe := filepath.Join(e.Root, "bin", "dkctl")
 	kubeconfig.ExecutableFunc = func() (string, error) { return exe, nil }

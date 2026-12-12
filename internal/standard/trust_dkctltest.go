@@ -10,6 +10,13 @@ import "os"
 // EnvTestAllowedSigners names an allowed_signers file that replaces the
 // embedded one. It exists only in binaries built with -tags dkctltest
 // (integration tests); regular builds never read it.
+//
+//   - unset or "": the embedded trust/allowed_signers is used.
+//   - an empty file (or one with only comments): verification is disabled,
+//     with the usual warning, whatever the embedded file holds. Tests that
+//     sync unsigned fixture commits use this.
+//   - a file with signers: those signers are required.
+//   - an unreadable path: verification stays on and always fails.
 const EnvTestAllowedSigners = "DKCTL_TEST_ALLOWED_SIGNERS"
 
 func init() {

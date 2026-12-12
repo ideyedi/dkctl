@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 ideyedi
 
-//go:build integration
+//go:build integration && dkctltest
 
 // Integration tests of the standard configuration distribution (spec 6.2,
 // M4). They drive internal/standard directly against a local bare
@@ -9,9 +9,11 @@
 //
 //	go test -tags 'integration dkctltest' ./test/integration/ -run 'Sync|Apply|Recover|Standard'
 //
-// The dkctltest tag adds standard_dkctltest_test.go (signature
-// verification with a test allowed_signers file and apply-failure
-// injection); without it the remaining tests still run.
+// They need the dkctltest tag: the fixture commits are unsigned, so stdEnv
+// switches signature verification off with DKCTL_TEST_ALLOWED_SIGNERS
+// pointing at an empty file, which keeps them working once the owner
+// fills the embedded trust/allowed_signers. standard_dkctltest_test.go
+// turns verification on with a test key and injects apply failures.
 package integration
 
 import (
@@ -209,10 +211,13 @@ func TestSyncRefArguments(t *testing.T) {
 			t.Errorf("%s %s: %v", c.repo, c.ref, err)
 		}
 	}
-	// A 64-hex ref is accepted as a SHA (and then not found here).
-	_, _, err := syncOut(t, p, standard.SyncOptions{Repo: r.URL, Ref: strings.Repeat("ab", 32)})
-	if err == nil || strings.Contains(err.Error(), "전체 커밋 SHA") {
-		t.Errorf("64-hex: %v", err)
+	// Full 40/64-hex refs are accepted as SHAs; one missing from the
+	// repository (or of the other object format) is "ref 없음" (exit 12).
+	for _, sha := range []string{strings.Repeat("ab", 32), strings.Repeat("1", 40)} {
+		_, _, err := syncOut(t, p, standard.SyncOptions{Repo: r.URL, Ref: sha})
+		if standard.ExitCodeOf(err) != standard.ExitRefMissing || !strings.HasPrefix(err.Error(), "ref '"+sha+"'를 찾을 수 없습니다.") {
+			t.Errorf("%s: %d %v", sha[:8], standard.ExitCodeOf(err), err)
+		}
 	}
 	if _, err := os.Stat(p.StandardCurrent()); !errors.Is(err, os.ErrNotExist) {
 		t.Error("current/ created by a failed sync")
@@ -287,7 +292,13 @@ func TestSyncValidationFailuresKeepCurrent(t *testing.T) {
 
 func TestSyncSignatureDisabledWarns(t *testing.T) {
 	_, p := stdEnv(t)
-	t.Setenv("DKCTL_TEST_ALLOWED_SIGNERS", "")
+	// An empty override file disables verification whatever the embedded
+	// allowed_signers holds (unset would mean "use the embedded file").
+	empty := filepath.Join(t.TempDir(), "allowed_signers")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(standard.EnvTestAllowedSigners, empty)
 	r := newStdRepo(t, "")
 	_, errs := mustSync(t, p, standard.SyncOptions{Repo: r.URL, Ref: "stable"})
 	if !strings.Contains(errs, "서명을 확인하지 않습니다") {

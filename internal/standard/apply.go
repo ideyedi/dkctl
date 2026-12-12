@@ -172,27 +172,35 @@ func Apply(p home.Paths, opts ApplyOptions) (*ApplyResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dkctl 실행 파일 경로를 알 수 없습니다: %w", err)
 	}
-	existing, err := os.ReadFile(p.Kubeconfig())
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	// Names that could be read are kept; when some file is unreadable the
+	// current-context is left alone (it may name one of its contexts).
+	userCtx, ctxErr := kubeconfig.ContextNames(UserKubeconfigFiles(p))
+	if ctxErr != nil {
+		warn(fmt.Sprintf("사용자 kubeconfig를 읽을 수 없어 사용자 컨텍스트를 확인하지 못했습니다: %v", ctxErr))
 	}
-	userCtx, err := kubeconfig.ContextNames(UserKubeconfigFiles(p))
-	if err != nil {
-		warn(fmt.Sprintf("사용자 kubeconfig를 읽을 수 없어 사용자 컨텍스트를 확인하지 못했습니다: %v", err))
-		userCtx = map[string]bool{}
-	}
-	gen, err := kubeconfig.Generate(kubeconfig.Input{
-		Catalog:      loaded.Catalog,
-		Profiles:     profiles,
-		Executable:   exe,
-		Home:         p.Root,
-		Existing:     existing,
-		UserContexts: userCtx,
+	// Read, merge and write under the kubeconfig lock so a concurrent
+	// `kubectl config` change is not overwritten.
+	var gen *kubeconfig.Result
+	var genErr error
+	err = kubeconfig.Update(p.Kubeconfig(), func(existing []byte) ([]byte, error) {
+		gen, genErr = kubeconfig.Generate(kubeconfig.Input{
+			Catalog:             loaded.Catalog,
+			Profiles:            profiles,
+			Executable:          exe,
+			Home:                p.Root,
+			Existing:            existing,
+			UserContexts:        userCtx,
+			UserContextsUnknown: ctxErr != nil,
+		})
+		if genErr != nil {
+			return nil, genErr
+		}
+		return gen.Data, nil
 	})
-	if err != nil {
-		return nil, err
+	if genErr != nil {
+		return nil, genErr
 	}
-	if err := kubeconfig.Write(p.Kubeconfig(), gen.Data); err != nil {
+	if err != nil {
 		return nil, fmt.Errorf("kubeconfig 쓰기 실패: %w", err)
 	}
 	for _, w := range gen.Warnings {

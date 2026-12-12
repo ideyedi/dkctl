@@ -84,13 +84,52 @@ func gitEnv(interactive bool) []string {
 	return env
 }
 
+// strippedGitVars are inherited variables that would make git operate on a
+// repository other than the one in gitCall.Dir (the list printed by `git
+// rev-parse --local-env-vars` plus discovery settings) or inject config
+// that overrides ours. Git hooks export some of them.
+var strippedGitVars = map[string]bool{
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+	"GIT_COMMON_DIR":                   true,
+	"GIT_NAMESPACE":                    true,
+	"GIT_PREFIX":                       true,
+	"GIT_CEILING_DIRECTORIES":          true,
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM":  true,
+	"GIT_GRAFT_FILE":                   true,
+	"GIT_REPLACE_REF_BASE":             true,
+	"GIT_SHALLOW_FILE":                 true,
+	"GIT_NO_REPLACE_OBJECTS":           true,
+	"GIT_IMPLICIT_WORK_TREE":           true,
+	"GIT_INTERNAL_SUPER_PREFIX":        true,
+}
+
+// gitBaseEnv filters environ (os.Environ form) for git: repository
+// selection and config injection variables are removed. Names are compared
+// case-insensitively (Windows environment names are).
+func gitBaseEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		up := strings.ToUpper(name)
+		if strippedGitVars[up] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // gitCmd builds the exec.Cmd for c. Timeouts are applied by runGit
 // through ctx.
 func gitCmd(ctx context.Context, gitBin string, c gitCall) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, gitBin, gitArgv(c, runtime.GOOS)...)
 	cmd.Dir = c.Dir
 	interactive := stdinIsTerminal()
-	cmd.Env = append(os.Environ(), gitEnv(interactive)...)
+	cmd.Env = append(gitBaseEnv(os.Environ()), gitEnv(interactive)...)
 	if interactive {
 		cmd.Stdin = os.Stdin
 	}
@@ -177,6 +216,7 @@ var (
 		"not our ref",                  // SHA not advertised/allowed
 		"unadvertised object",          // SHA not allowed
 		"reference is not a tree",      // checkout of a missing SHA
+		"unable to read tree",          // checkout of a missing SHA (git >= 2.4x)
 		"did not match any file",       // checkout of a missing SHA (pathspec)
 		"unknown revision",             // missing SHA
 		"not a valid object name",      // missing SHA

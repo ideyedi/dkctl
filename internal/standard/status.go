@@ -115,7 +115,9 @@ func remoteState(ctx context.Context, repo, ref, commit string) (RemoteState, st
 	if err != nil {
 		return RemoteUnknown, ""
 	}
-	out, err := runGit(ctx, gitBin, gitCall{Args: []string{"ls-remote"}, Pos: []string{normalizeRepo(repo), ref}, Timeout: gitLsRemoteTimeout})
+	// ls-remote filters by pattern, so the peeled line of an annotated tag
+	// (refs/tags/<ref>^{}) is only listed when asked for explicitly.
+	out, err := runGit(ctx, gitBin, gitCall{Args: []string{"ls-remote"}, Pos: []string{normalizeRepo(repo), ref, ref + "^{}"}, Timeout: gitLsRemoteTimeout})
 	if err != nil {
 		return RemoteUnknown, ""
 	}

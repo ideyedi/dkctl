@@ -130,3 +130,43 @@ func TestUserKubeconfigFiles(t *testing.T) {
 		t.Errorf("no ~/.kube/config: %v", got)
 	}
 }
+
+// TestApplyKeepsCurrentContextWithBrokenUserKubeconfig: an unreadable
+// file in KUBECONFIG must not make apply reset a current-context that
+// names a user context (6.1.3).
+func TestApplyKeepsCurrentContextWithBrokenUserKubeconfig(t *testing.T) {
+	for name, where := range map[string]string{"in readable file": "good", "in broken file": "broken"} {
+		t.Run(name, func(t *testing.T) {
+			p := newHome(t)
+			fakeExecutable(t)
+			installFixture(t, p, "c1")
+			dir := t.TempDir()
+			good := filepath.Join(dir, "config")
+			broken := filepath.Join(dir, "broken.yaml")
+			ctx := "apiVersion: v1\nkind: Config\ncontexts:\n- name: kind-dev\n  context:\n    cluster: c\n    user: u\n"
+			other := "apiVersion: v1\nkind: Config\ncontexts:\n- name: other\n  context:\n    cluster: c\n    user: u\n"
+			if where == "good" {
+				writeFile(t, good, ctx)
+			} else {
+				writeFile(t, good, other)
+			}
+			writeFile(t, broken, "contexts: [\n")
+			t.Setenv("KUBECONFIG", p.Kubeconfig()+string(os.PathListSeparator)+good+string(os.PathListSeparator)+broken)
+			writeFile(t, p.Kubeconfig(), "apiVersion: v1\nkind: Config\ncurrent-context: kind-dev\n")
+			var stderr strings.Builder
+			if _, err := Apply(p, ApplyOptions{Stderr: &stderr}); err != nil {
+				t.Fatalf("apply: %v (%s)", err, stderr.String())
+			}
+			cfg, err := clientcmd.LoadFromFile(p.Kubeconfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.CurrentContext != "kind-dev" {
+				t.Errorf("current-context reset to %q (%s)", cfg.CurrentContext, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "사용자 kubeconfig를 읽을 수 없어") {
+				t.Errorf("missing warning: %q", stderr.String())
+			}
+		})
+	}
+}

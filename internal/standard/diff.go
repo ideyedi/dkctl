@@ -19,17 +19,82 @@ import (
 // SecurityHeader starts the dangerous-change block (6.2.2 step 8).
 const SecurityHeader = "[보안 확인 필요]"
 
-// commandSpec is the command a plugin or hotkey runs.
+// commandSpec is what a plugin or hotkey runs, including every field of
+// a k9s plugin that changes which commands are executed or how: command,
+// args, pipes (each one a command k9s runs and feeds the output to), input
+// defaults (substituted into args as $INPUT_*), background, confirm and
+// dangerous (dangerous plugins are hidden in read-only mode).
 type commandSpec struct {
-	Command string
-	Args    []string
+	Command    string
+	Args       []string
+	Pipes      []string
+	Inputs     []string // "name=default"
+	Background string
+	Confirm    string
+	Dangerous  string
 }
 
 func (c commandSpec) String() string {
-	if len(c.Args) == 0 {
-		return "command: " + c.Command
+	parts := []string{"command: " + c.Command}
+	if len(c.Args) > 0 {
+		parts = append(parts, fmt.Sprintf("args: [%s]", strings.Join(c.Args, " ")))
 	}
-	return fmt.Sprintf("command: %s, args: [%s]", c.Command, strings.Join(c.Args, " "))
+	if len(c.Pipes) > 0 {
+		parts = append(parts, fmt.Sprintf("pipes: [%s]", strings.Join(c.Pipes, " | ")))
+	}
+	if len(c.Inputs) > 0 {
+		parts = append(parts, fmt.Sprintf("inputs: [%s]", strings.Join(c.Inputs, " ")))
+	}
+	for _, f := range []struct{ name, v string }{{"background", c.Background}, {"confirm", c.Confirm}, {"dangerous", c.Dangerous}} {
+		if f.v != "" {
+			parts = append(parts, f.name+": "+f.v)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// stringList renders a YAML sequence as strings (nil when v is not one).
+func stringList(v any) []string {
+	items, ok := v.([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, a := range items {
+		out = append(out, fmt.Sprint(a))
+	}
+	return out
+}
+
+// scalar renders a scalar field ("" when absent).
+func scalar(v any) string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
+// pluginSpec extracts the commandSpec of one plugin or hotkey entry.
+func pluginSpec(e map[string]any) commandSpec {
+	spec := commandSpec{
+		Args:       stringList(e["args"]),
+		Pipes:      stringList(e["pipes"]),
+		Background: scalar(e["background"]),
+		Confirm:    scalar(e["confirm"]),
+		Dangerous:  scalar(e["dangerous"]),
+	}
+	spec.Command, _ = e["command"].(string)
+	if inputs, ok := e["inputs"].([]any); ok {
+		for _, raw := range inputs {
+			in, _ := raw.(map[string]any)
+			if in == nil {
+				spec.Inputs = append(spec.Inputs, fmt.Sprint(raw))
+				continue
+			}
+			spec.Inputs = append(spec.Inputs, scalar(in["name"])+"="+scalar(in["default"]))
+		}
+	}
+	return spec
 }
 
 // collectCommands reads every plugin and hotkey definition of the k9s/ tree
@@ -65,13 +130,7 @@ func collectCommands(dir string, files map[string]string) (plugins, hotkeys map[
 			if e == nil {
 				continue
 			}
-			spec := commandSpec{}
-			spec.Command, _ = e["command"].(string)
-			if args, ok := e["args"].([]any); ok {
-				for _, a := range args {
-					spec.Args = append(spec.Args, fmt.Sprint(a))
-				}
-			}
+			spec := pluginSpec(e)
 			if kind == "plugins" {
 				plugins[scope+"plugins/"+name] = spec
 			} else {

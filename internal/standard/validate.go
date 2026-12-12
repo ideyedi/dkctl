@@ -4,7 +4,6 @@
 package standard
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,9 +13,9 @@ import (
 	"strings"
 
 	k9scmd "github.com/derailed/k9s/cmd"
-	"sigs.k8s.io/yaml"
 
 	"github.com/ideyedi/dkctl/internal/catalog"
+	"github.com/ideyedi/dkctl/internal/k9scfg"
 )
 
 // OSKey is the dkctl-only plugin key restricting a plugin to some OSes
@@ -80,19 +79,12 @@ func isYAML(name string) bool {
 	return strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml")
 }
 
-// readYAMLMap parses a YAML document strictly (duplicate keys are errors)
-// into a generic map. An empty document yields a nil map.
+// readYAMLMap parses a k9s YAML document with the parser k9s uses (yaml.v3,
+// duplicate keys are errors). An empty document yields a nil map.
 func readYAMLMap(data []byte) (map[string]any, error) {
-	js, err := yaml.YAMLToJSONStrict(data)
-	if err != nil {
+	m, err := k9scfg.ParseYAMLMap(data)
+	if err != nil || len(m) == 0 {
 		return nil, err
-	}
-	if strings.TrimSpace(string(js)) == "null" {
-		return nil, nil
-	}
-	var m map[string]any
-	if err := json.Unmarshal(js, &m); err != nil {
-		return nil, errors.New("최상위가 맵이 아닙니다")
 	}
 	return m, nil
 }
@@ -227,7 +219,7 @@ func validateK9s(v *validation, dir string, files map[string]string) {
 				delete(entry, OSKey)
 			}
 		}
-		bb, err := yaml.Marshal(doc)
+		bb, err := k9scfg.MarshalYAML(doc)
 		if err != nil {
 			v.problem("%s: %v", display, err)
 			continue

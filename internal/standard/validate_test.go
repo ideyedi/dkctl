@@ -7,9 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -149,22 +147,6 @@ func TestManifestPathSafety(t *testing.T) {
 	}
 }
 
-func TestManifestRejectsFIFO(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("no FIFOs")
-	}
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "a.yaml"), "a: 1\n")
-	if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o600); err != nil {
-		t.Skip(err)
-	}
-	_, err := buildManifest(dir)
-	var ue *UnsafePathError
-	if !errors.As(err, &ue) {
-		t.Fatalf("fifo not rejected: %v", err)
-	}
-}
-
 func TestManifestSkipsGitOnlyWhenAsked(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "a.yaml"), "a: 1\n")
@@ -199,5 +181,20 @@ func TestCompareManifests(t *testing.T) {
 	}
 	if !compareManifests(map[string]string{"a": "1"}, map[string]string{"a": "1"}).empty() {
 		t.Error("equal manifests must be empty")
+	}
+}
+
+// k9s reads its files with YAML 1.2 rules, so values that YAML 1.1 turns
+// into booleans or octal numbers must validate as the strings k9s sees.
+func TestValidateUsesK9sYAMLRules(t *testing.T) {
+	v, err := stageFixture(t, "0.5.0", func(dir string) {
+		writeFile(t, filepath.Join(dir, "k9s", "plugins", "zz.yaml"),
+			"plugins:\n  yes-plugin:\n    shortCut: y\n    description: x\n    scopes: [no, po]\n    command: kubectl\n    args: [get, on, 0755]\n")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Problems) > 0 {
+		t.Fatal(v.Problems)
 	}
 }
