@@ -14,11 +14,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/processcreds"
 	"github.com/aws/aws-sdk-go-v2/credentials/ssocreds"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -262,9 +264,45 @@ func (i *Issuer) classify(err error, req Request, res *awsprof.Resolution) error
 		return &UserError{Kind: ErrProfileNotFound, Err: err,
 			Msg: fmt.Sprintf("AWS 프로필 '%s'가 없습니다. 'dkctl auth profiles'로 필요한 프로필을 확인하세요.", req.Profile)}
 	}
+	var pe *processcreds.ProviderError
+	if errors.As(err, &pe) || mayContainSecret(err.Error()) {
+		return credentialProcessError(req.Profile, err)
+	}
 	return &UserError{Kind: ErrCredentials, Err: err,
 		Msg: fmt.Sprintf("AWS 자격증명을 가져오지 못했습니다(프로필 %s): %v", req.Profile, err)}
 }
+
+// credentialProcessError builds the error for a failed credential_process.
+// The SDK error text can embed the process's full stdout (including
+// SecretAccessKey and SessionToken) when the output does not parse, so
+// neither the message nor the cause chain carries it (12.4). Only the exit
+// status or a timeout, which never contain process output, is kept.
+func credentialProcessError(profile string, err error) error {
+	detail := "출력을 해석하지 못했거나 필수 값이 없습니다"
+	cause := errCredentialProcess
+	var pe *processcreds.ProviderError
+	var ee *exec.ExitError
+	switch {
+	case errors.As(err, &pe) && pe.Err != nil && strings.HasPrefix(pe.Err.Error(), "credential process timed out"):
+		// Only the SDK's fixed prefix is inspected; the text is not shown.
+		detail = "명령 실행 시간이 초과되었습니다"
+		cause = fmt.Errorf("%w: timed out", errCredentialProcess)
+	case errors.As(err, &ee):
+		detail = fmt.Sprintf("명령이 실패했습니다(종료 코드 %d)", ee.ExitCode())
+		cause = fmt.Errorf("%w: exit code %d", errCredentialProcess, ee.ExitCode())
+	}
+	return &UserError{Kind: ErrCredentials, Err: cause,
+		Msg: fmt.Sprintf("AWS 자격증명을 가져오지 못했습니다(프로필 %s): credential_process %s. 명령을 직접 실행해 출력(Version 1 JSON, Expiration은 RFC3339)을 확인하세요.", profile, detail)}
+}
+
+// mayContainSecret is a safety net for SDK errors that embed process
+// output without wrapping a *processcreds.ProviderError.
+func mayContainSecret(msg string) bool {
+	return strings.Contains(msg, "SecretAccessKey") || strings.Contains(msg, "SessionToken") || strings.Contains(msg, "process output")
+}
+
+// errCredentialProcess is the sanitized cause of credential_process failures.
+var errCredentialProcess = errors.New("credential_process failed")
 
 // isSSOSessionError: legacy SSO profiles fail with *ssocreds.InvalidTokenError;
 // sso_session profiles return the token cache error unwrapped (missing file

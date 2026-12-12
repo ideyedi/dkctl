@@ -48,9 +48,7 @@ const awsInstallHint = "AWS CLI(aws)를 찾을 수 없습니다. SSO 로그인�
 // interrupted-sync recovery (6.2.6), the stale-sync notice (6.2.4, only when
 // stale is true) and the kubeconfig command-path check (6.1.3).
 func interactivePreamble(p home.Paths, stderr io.Writer, stale bool) {
-	if err := standard.Recover(p, stderr); err != nil {
-		fmt.Fprintf(stderr, "경고: 표준 설정 복구 실패: %v\n", err)
-	}
+	recoverStandard(p, stderr)
 	if stale {
 		if msg := standard.StaleWarning(p, time.Now()); msg != "" {
 			fmt.Fprintln(stderr, msg)
@@ -60,6 +58,14 @@ func interactivePreamble(p home.Paths, stderr io.Writer, stale bool) {
 		if recorded, mismatch := kubeconfig.CommandPathMismatch(p.Kubeconfig(), exe); mismatch {
 			fmt.Fprintln(stderr, kubeconfig.CommandPathWarning(recorded, exe))
 		}
+	}
+}
+
+// recoverStandard runs the interrupted-sync recovery (6.2.6); its notices,
+// including the 'dkctl config apply' advice after a rollback, go to stderr.
+func recoverStandard(p home.Paths, stderr io.Writer) {
+	if err := standard.Recover(p, stderr); err != nil {
+		fmt.Fprintf(stderr, "경고: 표준 설정 복구 실패: %v\n", err)
 	}
 }
 
@@ -184,22 +190,28 @@ func resolvedProfiles(uc *userconfig.UserConfig, c catalog.Cluster) (catalog.Res
 // setCurrentContext updates current-context in the dkctl kubeconfig (the
 // first file of the chain, so the merged current-context follows it).
 func setCurrentContext(path, ctxName string) error {
-	cfg, err := clientcmd.LoadFromFile(path)
-	if err != nil {
-		return fmt.Errorf("dkctl kubeconfig를 읽을 수 없습니다(%s): %w", path, err)
-	}
-	if _, ok := cfg.Contexts[ctxName]; !ok {
-		return fmt.Errorf("dkctl kubeconfig에 컨텍스트 %q가 없습니다. 'dkctl config apply'를 실행하세요", ctxName)
-	}
-	if cfg.CurrentContext == ctxName {
+	errUnchanged := errors.New("unchanged")
+	err := kubeconfig.Update(path, func(existing []byte) ([]byte, error) {
+		if existing == nil {
+			return nil, fmt.Errorf("dkctl kubeconfig가 없습니다(%s). 'dkctl config apply'를 실행하세요", path)
+		}
+		cfg, err := clientcmd.Load(existing)
+		if err != nil {
+			return nil, fmt.Errorf("dkctl kubeconfig를 읽을 수 없습니다(%s): %w", path, err)
+		}
+		if _, ok := cfg.Contexts[ctxName]; !ok {
+			return nil, fmt.Errorf("dkctl kubeconfig에 컨텍스트 %q가 없습니다. 'dkctl config apply'를 실행하세요", ctxName)
+		}
+		if cfg.CurrentContext == ctxName {
+			return nil, errUnchanged
+		}
+		cfg.CurrentContext = ctxName
+		return clientcmd.Write(*cfg)
+	})
+	if errors.Is(err, errUnchanged) {
 		return nil
 	}
-	cfg.CurrentContext = ctxName
-	data, err := clientcmd.Write(*cfg)
-	if err != nil {
-		return err
-	}
-	return kubeconfig.Write(path, data)
+	return err
 }
 
 // ---- dkctl clusters ----

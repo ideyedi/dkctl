@@ -26,16 +26,27 @@ func init() {
 // stderrIsTerminal is replaceable in tests.
 var stderrIsTerminal = func() bool { return term.IsTerminal(int(os.Stderr.Fd())) }
 
-// chainFiles returns the kubeconfig files in effect for a kubectl/k9s run:
-// the --kubeconfig value if given, else the KUBECONFIG chain (5.5.3).
+// chainFiles returns the kubeconfig files kubectl/k9s use for args, exactly
+// as kubectlx.ApplyKubeconfigChain would set them up (5.5.3): the
+// --kubeconfig value if given; in passthrough mode the user's KUBECONFIG
+// or ~/.kube/config, without the dkctl kubeconfig; otherwise the chain
+// with the dkctl kubeconfig first. It is correct both in plain dkctl
+// commands (KUBECONFIG is the user's shell value) and after the chain has
+// been applied (ChainValue does not duplicate the dkctl kubeconfig).
 func chainFiles(p home.Paths, args []string) []string {
 	if v := flagValue(args, "--kubeconfig"); v != "" {
 		return []string{v}
 	}
-	if v := os.Getenv("KUBECONFIG"); v != "" {
-		return filepath.SplitList(v)
+	if os.Getenv(kubectlx.EnvKubeconfigMode) == "passthrough" {
+		if v := os.Getenv("KUBECONFIG"); v != "" {
+			return filepath.SplitList(v)
+		}
+		if uh := home.UserHome(); uh != "" {
+			return []string{filepath.Join(uh, ".kube", "config")}
+		}
+		return nil
 	}
-	return filepath.SplitList(kubectlx.ChainValue(p, ""))
+	return filepath.SplitList(kubectlx.ChainValue(p, os.Getenv("KUBECONFIG")))
 }
 
 // flagValue returns the value of a long flag ("--name v" or "--name=v")

@@ -38,6 +38,7 @@ func newConfigPathCmd(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			interactivePreamble(p, app.ErrOut, false)
 			rows := [][2]string{
 				{"home", p.Root},
 				{"config", p.UserConfig()},

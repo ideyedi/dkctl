@@ -65,7 +65,9 @@ func newDoctorCmd(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			interactivePreamble(p, io.Discard, false)
+			// Recovery notices and the command-path warning go to stderr
+			// (6.2.6, 6.1.3); check 5 also reports the mismatch on stdout.
+			interactivePreamble(p, app.ErrOut, false)
 			env := doctorEnv{p: p, goos: runtime.GOOS, getenv: os.Getenv, lookPath: exec.LookPath, exe: kubeconfig.ExecutableFunc, now: time.Now()}
 			results := runDoctor(cmd, env)
 			fails := printDoctor(app.Out, results)
@@ -261,7 +263,10 @@ func runDoctor(cmd *cobra.Command, e doctorEnv) []checkResult {
 	if e.goos == "windows" {
 		h, up := e.getenv("HOME"), e.getenv("USERPROFILE")
 		if h != "" && up != "" && !strings.EqualFold(filepath.Clean(h), filepath.Clean(up)) {
-			add(levelWarn, "홈 디렉터리", fmt.Sprintf("HOME(%s)과 USERPROFILE(%s)이 다릅니다. dkctl 홈 %s, kubeconfig 기본 %s", h, up, home.UserHome(), filepath.Join(home.UserHome(), ".kube", "config")), "도구마다 다른 홈의 파일을 읽을 수 있습니다. HOME을 지우거나 USERPROFILE과 맞추세요")
+			af := awsprof.DefaultFiles()
+			add(levelWarn, "홈 디렉터리", fmt.Sprintf("HOME(%s)과 USERPROFILE(%s)이 다릅니다. dkctl 홈 %s, kubeconfig 기본 %s, AWS config %s, AWS credentials %s",
+				h, up, p.Root, filepath.Join(home.UserHome(), ".kube", "config"), af.Config, af.Credentials),
+				"도구마다 다른 홈의 파일을 읽을 수 있습니다. HOME을 지우거나 USERPROFILE과 맞추세요")
 		}
 	}
 
