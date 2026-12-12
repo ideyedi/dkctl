@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -105,29 +106,18 @@ type PartialEntry struct {
 	Created bool `json:"created,omitempty"`
 }
 
+// invalidPathCharsRX is copied verbatim from K9s v0.60.0
+// internal/config/data/helpers.go (https://github.com/derailed/k9s),
+// Copyright Authors of K9s, licensed under the Apache License 2.0.
+// Modified for dkctl: copied into this package because the k9s package is
+// internal.
+var invalidPathCharsRX = regexp.MustCompile(`[:/]+`)
+
 // SanitizeFileName mirrors k9s' data.SanitizeFileName so that dkctl writes
 // per-context files where k9s looks for them: every run of ':' and/or '/'
 // becomes a single '-'.
-//
-// Derived from K9s v0.60.0 internal/config/data/helpers.go
-// (https://github.com/derailed/k9s), Copyright Authors of K9s, licensed
-// under the Apache License 2.0. Reimplemented here because the k9s package
-// is internal.
 func SanitizeFileName(name string) string {
-	var b strings.Builder
-	inRun := false
-	for _, r := range name {
-		if r == ':' || r == '/' {
-			if !inRun {
-				b.WriteByte('-')
-				inRun = true
-			}
-			continue
-		}
-		inRun = false
-		b.WriteRune(r)
-	}
-	return b.String()
+	return invalidPathCharsRX.ReplaceAllString(name, "-")
 }
 
 // ContextDir returns the per-context directory (relative, slash-separated)
