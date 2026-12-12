@@ -8,6 +8,7 @@ project_name: dkctl
 before:
   hooks:
     - go mod download
+    - ./hack/licenses.sh # 6 targets: go-licenses check/save + collect-notices -> THIRD_PARTY_LICENSES/
 builds:
   - id: dkctl
     main: ./cmd/dkctl
@@ -39,6 +40,17 @@ builds:
       - -X k8s.io/client-go/pkg/version.gitMinor=37
       - -X k8s.io/client-go/pkg/version.gitTreeState=clean
       - -X k8s.io/client-go/pkg/version.buildDate={{ .Date }}
+archives:
+  - ids: [dkctl]
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - THIRD_PARTY_LICENSES/**/*
 checksum:
   algorithm: sha256
 snapshot:
