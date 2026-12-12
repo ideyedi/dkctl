@@ -1,0 +1,2 @@
+aliases:
+  ing: networking.k8s.io/v1/ingresses

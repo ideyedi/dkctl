@@ -1,0 +1,5 @@
+hotKeys:
+  shift-9:
+    shortCut: Shift-9
+    description: Alpha ingresses
+    command: ingresses

@@ -1,0 +1,32 @@
+# Test fixture: two fake EKS clusters. Endpoints, account IDs and CA
+# certificates are fabricated test values (self-signed, test-only).
+apiVersion: dkctl/v1
+kind: ClusterCatalog
+clusters:
+  - name: alpha
+    description: "test cluster with ro and rw access"
+    eksName: alpha-eks
+    region: us-east-1
+    accountId: "123456789012"
+    endpoint: https://0123456789ABCDEF0123456789ABCDEF.gr7.us-east-1.eks.amazonaws.com
+    certificateAuthorityData: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJiVENDQVJPZ0F3SUJBZ0lCQVRBS0JnZ3Foa2pPUFFRREFqQWVNUnd3R2dZRFZRUURFeE5rYTJOMGJDMTAKWlhOMExXTmhMV0ZzY0doaE1CNFhEVEkyTURFd01UQXdNREF3TUZvWERUUTJNREV3TVRBd01EQXdNRm93SGpFYwpNQm9HQTFVRUF4TVRaR3RqZEd3dGRHVnpkQzFqWVMxaGJIQm9ZVEJaTUJNR0J5cUdTTTQ5QWdFR0NDcUdTTTQ5CkF3RUhBMElBQkNId2s2bGxIeitwNUUreCtNeFNiUko4UktWUW9lbFU0Y09RaU1qcEVLNHNXTVBnMjV2cVFTTkUKcC9ON2JYSjJJMjZpZTN3ZFpWNGg3VkRJRktrV1ZLT2pRakJBTUE0R0ExVWREd0VCL3dRRUF3SUNCREFQQmdOVgpIUk1CQWY4RUJUQURBUUgvTUIwR0ExVWREZ1FXQkJTdlMvSmY3ZENIcmRoVmJRcnIwb0RpUHdRL2tqQUtCZ2dxCmhrak9QUVFEQWdOSUFEQkZBaUJwS2hvdFFQSi9pdE5nenlSNk8wdVpraE50c25SQUI2RmlxckRGb2JqdUd3SWgKQUliaHZ6aGhiQW45bGcveE5sRlZybTdHMVU1ckJYRTM3UWtDSUorTE9XWlAKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+    defaultNamespace: apps
+    labels:
+      env: test
+    access:
+      ro:
+        awsProfile: dkctl-alpha-ro
+      rw:
+        awsProfile: dkctl-alpha-rw
+  - name: beta
+    description: "test cluster with ro access only"
+    eksName: beta-eks
+    region: us-west-2
+    accountId: "111122223333"
+    endpoint: https://FEDCBA9876543210FEDCBA9876543210.yl4.us-west-2.eks.amazonaws.com
+    certificateAuthorityData: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJhakNDQVJHZ0F3SUJBZ0lCQVRBS0JnZ3Foa2pPUFFRREFqQWRNUnN3R1FZRFZRUURFeEprYTJOMGJDMTAKWlhOMExXTmhMV0psZEdFd0hoY05Nall3TVRBeE1EQXdNREF3V2hjTk5EWXdNVEF4TURBd01EQXdXakFkTVJzdwpHUVlEVlFRREV4SmthMk4wYkMxMFpYTjBMV05oTFdKbGRHRXdXVEFUQmdjcWhrak9QUUlCQmdncWhrak9QUU1CCkJ3TkNBQVMzVGEvVTI5Z092bGoxQ04yWTFVU0VQOW03cVJZTnNVWUJ5M1BjdGVCdHliMTJyWTdnVXRvNnF5aXMKWXpnQ29GUDVMeHJnNnhZL01ScDVjSTlFMXVrcG8wSXdRREFPQmdOVkhROEJBZjhFQkFNQ0FnUXdEd1lEVlIwVApBUUgvQkFVd0F3RUIvekFkQmdOVkhRNEVGZ1FVS2d0Slc5VzhFUEtXZ3RiOWNsWkhlZ3VjUkhFd0NnWUlLb1pJCnpqMEVBd0lEUndBd1JBSWdVdm5sV04vRGFOS0lyckFMekpZa0p0UnhjQ0VTdkIrVXlsa1M4VnMwWlpvQ0lINDMKT1pNVU1JZ0tyVlloTFRZWDVzajFkZXpqd2w1UWZpMGpoVk5kb0xwbQotLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tCg==
+    labels:
+      env: test
+    access:
+      ro:
+        awsProfile: dkctl-beta-ro

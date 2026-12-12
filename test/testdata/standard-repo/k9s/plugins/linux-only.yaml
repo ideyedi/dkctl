@@ -1,0 +1,14 @@
+plugins:
+  node-shell:
+    shortCut: Shift-S
+    description: Show node labels (bash)
+    scopes:
+      - nodes
+    command: bash
+    background: false
+    x-dkctl-os:
+      - linux
+      - darwin
+    args:
+      - -c
+      - kubectl get node "$NAME" --context "$CONTEXT" --show-labels

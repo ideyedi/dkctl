@@ -1,0 +1,16 @@
+plugins:
+  pod-describe:
+    shortCut: Shift-D
+    description: Describe pod
+    scopes:
+      - pods
+    command: kubectl
+    background: false
+    args:
+      - describe
+      - pod
+      - $NAME
+      - -n
+      - $NAMESPACE
+      - --context
+      - $CONTEXT

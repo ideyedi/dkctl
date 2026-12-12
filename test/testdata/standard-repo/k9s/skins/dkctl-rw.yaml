@@ -1,0 +1,5 @@
+k9s:
+  body:
+    fgColor: white
+    bgColor: darkred
+    logoColor: yellow

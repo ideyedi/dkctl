@@ -1,0 +1,9 @@
+views:
+  v1/pods:
+    sortColumn: AGE:desc
+    columns:
+      - NAMESPACE
+      - NAME
+      - READY
+      - STATUS
+      - AGE

@@ -1,0 +1,13 @@
+k9s:
+  refreshRate: 2
+  readOnly: false
+  noExitOnCtrlC: true
+  ui:
+    enableMouse: false
+    headless: false
+    logoless: true
+    skin: dkctl-default
+  logger:
+    tail: 200
+    buffer: 5000
+    sinceSeconds: 300

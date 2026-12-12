@@ -1,0 +1,15 @@
+plugins:
+  alpha-logs:
+    shortCut: Shift-L
+    description: Alpha pod logs
+    scopes:
+      - pods
+    command: kubectl
+    background: false
+    args:
+      - logs
+      - $NAME
+      - -n
+      - $NAMESPACE
+      - --context
+      - $CONTEXT

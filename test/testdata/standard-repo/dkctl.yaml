@@ -1,0 +1,8 @@
+# Test fixture: standard repository metadata (spec 6.2.1).
+apiVersion: dkctl/v1
+kind: Standard
+schemaVersion: 1
+minDkctlVersion: 0.1.0
+k9s:
+  defaultSkin: dkctl-default
+  rwSkin: dkctl-rw

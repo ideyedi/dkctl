@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 ideyedi
+
+package standard
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/ideyedi/dkctl/internal/buildinfo"
+	"github.com/ideyedi/dkctl/internal/userconfig"
+)
+
+func TestGitArgv(t *testing.T) {
+	got := gitArgv(gitCall{Args: []string{"clone", "--depth", "1"}, Pos: []string{"-evil", "dir"}}, "linux")
+	want := []string{"-c", "core.autocrlf=false", "-c", "protocol.ext.allow=never", "clone", "--depth", "1", "--", "-evil", "dir"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("linux: %q", got)
+	}
+	got = gitArgv(gitCall{Config: []string{"gpg.format=ssh"}, Args: []string{"checkout", "--detach"}, Pos: []string{"abc"}, EndOfOptions: true}, "windows")
+	want = []string{"-c", "core.autocrlf=false", "-c", "protocol.ext.allow=never", "-c", "core.longpaths=true", "-c", "gpg.format=ssh", "checkout", "--detach", "--end-of-options", "abc"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("windows: %q", got)
+	}
+	got = gitArgv(gitCall{Args: []string{"rev-parse", "--verify", "HEAD"}}, "darwin")
+	if got[len(got)-1] != "HEAD" || strings.Contains(strings.Join(got, " "), " -- ") {
+		t.Errorf("no positional: %q", got)
+	}
+}
+
+func TestGitEnv(t *testing.T) {
+	ni := strings.Join(gitEnv(false), " ")
+	for _, want := range []string{"GIT_ALLOW_PROTOCOL=https:ssh:file", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never"} {
+		if !strings.Contains(ni, want) {
+			t.Errorf("non-interactive env lacks %s: %s", want, ni)
+		}
+	}
+	in := strings.Join(gitEnv(true), " ")
+	if strings.Contains(in, "GIT_TERMINAL_PROMPT") || strings.Contains(in, "GCM_INTERACTIVE") {
+		t.Errorf("interactive env must keep prompts: %s", in)
+	}
+}
+
+func TestClassifyGit(t *testing.T) {
+	cases := []struct {
+		stderr string
+		to     bool
+		want   failureKind
+	}{
+		{"fatal: unable to access 'https://h/r.git/': Could not resolve host: h", false, failNetwork},
+		{"fatal: unable to access 'https://h/r.git/': Failed to connect to h port 443 after 3 ms: Couldn't connect to server", false, failNetwork},
+		{"ssh: connect to host h port 22: Connection refused\nfatal: Could not read from remote repository.", false, failNetwork},
+		{"ssh: Could not resolve hostname h: nodename nor servname provided, or not known", false, failNetwork},
+		{"", true, failNetwork},
+		{"fatal: Authentication failed for 'https://h/r.git/'", false, failAuth},
+		{"fatal: could not read Username for 'https://h': terminal prompts disabled", false, failAuth},
+		{"git@h: Permission denied (publickey).\nfatal: Could not read from remote repository.", false, failAuth},
+		{"remote: Repository not found.\nfatal: repository 'https://h/r.git/' not found", false, failAuth},
+		{"fatal: unable to access 'https://h/r.git/': The requested URL returned error: 403", false, failAuth},
+		{"warning: Could not find remote branch nope to clone.\nfatal: Remote branch nope not found in upstream origin", false, failRef},
+		{"fatal: couldn't find remote ref refs/heads/nope", false, failRef},
+		{"error: Server does not allow request for unadvertised object 0123", false, failRef},
+		{"fatal: reference is not a tree: 0123", false, failRef},
+		{"error: pathspec '0123' did not match any file(s) known to git", false, failRef},
+		{"fatal: '/nope' does not appear to be a git repository", false, failOther},
+		{"something unexpected", false, failOther},
+	}
+	for _, c := range cases {
+		if got := classifyGit(c.stderr, c.to); got != c.want {
+			t.Errorf("classifyGit(%q, %v) = %v, want %v", c.stderr, c.to, got, c.want)
+		}
+	}
+}
+
+func TestGitFailureMessages(t *testing.T) {
+	repo := "https://user:secret@host.example/r.git?x=1"
+	cases := []struct {
+		stderr string
+		code   int
+		msg    string
+	}{
+		{"fatal: unable to access 'https://user:secret@host.example/r.git/': Could not resolve host: host.example", ExitNetwork, "표준 설정 저장소에 연결할 수 없습니다(https://***@host.example/r.git). 네트워크/VPN을 확인하세요."},
+		{"fatal: Authentication failed", ExitAuth, "표준 설정 저장소 인증에 실패했습니다. git 자격증명을 확인하세요."},
+		{"fatal: Remote branch v9 not found in upstream origin", ExitRefMissing, "ref 'v9'를 찾을 수 없습니다."},
+	}
+	for _, c := range cases {
+		var buf strings.Builder
+		err := gitFailure(&gitError{Args: []string{"clone"}, Stderr: c.stderr, Err: errors.New("exit status 128")}, repo, "v9", &buf)
+		if ExitCodeOf(err) != c.code || err.Error() != c.msg {
+			t.Errorf("got %d %q, want %d %q", ExitCodeOf(err), err.Error(), c.code, c.msg)
+		}
+		if strings.Contains(buf.String(), "secret") || strings.Contains(err.Error(), "secret") {
+			t.Errorf("secret leaked: %q / %q", buf.String(), err.Error())
+		}
+	}
+}
+
+func TestParseGitVersion(t *testing.T) {
+	cases := map[string][3]int{
+		"git version 2.54.0 (Apple Git-157)": {2, 54, 0},
+		"git version 2.45.1.windows.1":       {2, 45, 1},
+		"git version 2.34":                   {2, 34, 0},
+	}
+	for in, want := range cases {
+		got, ok := parseGitVersion(in)
+		if !ok || got != want {
+			t.Errorf("%q: %v %v", in, got, ok)
+		}
+	}
+	if v, _ := parseGitVersion("git version 2.33.9"); !versionLess(v, minSigningGit) {
+		t.Error("2.33.9 must be < 2.34")
+	}
+	if v, _ := parseGitVersion("git version 2.34.0"); versionLess(v, minSigningGit) {
+		t.Error("2.34.0 must be accepted")
+	}
+}
+
+func TestCheckRef(t *testing.T) {
+	sha1 := strings.Repeat("a", 40)
+	sha256 := strings.Repeat("b", 64)
+	if k, err := CheckRef(sha1); err != nil || k != RefSHA {
+		t.Errorf("40 hex: %v %v", k, err)
+	}
+	if k, err := CheckRef(sha256); err != nil || k != RefSHA {
+		t.Errorf("64 hex: %v %v", k, err)
+	}
+	for _, short := range []string{"abc1234", strings.Repeat("c", 39), "deadbeef"} {
+		_, err := CheckRef(short)
+		if ExitCodeOf(err) != ExitGeneric || err.Error() != "전체 커밋 SHA(40자리 또는 64자리)를 지정하세요." {
+			t.Errorf("%s: %v", short, err)
+		}
+	}
+	if _, err := CheckRef("--upload-pack=x"); ExitCodeOf(err) != ExitGeneric {
+		t.Errorf("leading dash: %v", err)
+	}
+	for _, ok := range []string{"stable", "v1.2.3", "main", "abc123", strings.Repeat("a", 41), "ABCDEF1"} {
+		if k, err := CheckRef(ok); err != nil || k != RefName {
+			t.Errorf("%s: %v %v", ok, k, err)
+		}
+	}
+	if err := CheckRepo("-oProxyCommand=x"); ExitCodeOf(err) != ExitGeneric {
+		t.Errorf("repo leading dash: %v", err)
+	}
+	if err := CheckRepo(""); ExitCodeOf(err) != ExitNoRepo || err.Error() != "표준 설정 저장소가 지정되지 않았습니다. --repo를 지정하세요." {
+		t.Errorf("empty repo: %v", err)
+	}
+}
+
+func TestResolveSource(t *testing.T) {
+	uc := userconfig.New()
+	repo, ref, err := ResolveSource(uc, "", "", false)
+	if err != nil || repo != buildinfo.ConfigRepoURL || ref != buildinfo.DefaultConfigRef {
+		t.Errorf("defaults: %s %s %v", repo, ref, err)
+	}
+	uc.Standard.Repo, uc.Standard.Ref = "file:///pinned", "v1"
+	if repo, ref, _ = ResolveSource(uc, "", "", false); repo != "file:///pinned" || ref != "v1" {
+		t.Errorf("config: %s %s", repo, ref)
+	}
+	if repo, ref, _ = ResolveSource(uc, "file:///flag", "v2", false); repo != "file:///flag" || ref != "v2" {
+		t.Errorf("flags: %s %s", repo, ref)
+	}
+	if repo, ref, _ = ResolveSource(uc, "", "", true); repo != buildinfo.ConfigRepoURL || ref != buildinfo.DefaultConfigRef {
+		t.Errorf("unpin: %s %s", repo, ref)
+	}
+	if _, _, err = ResolveSource(uc, "x", "", true); ExitCodeOf(err) != ExitGeneric {
+		t.Errorf("unpin+repo: %v", err)
+	}
+}
