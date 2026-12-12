@@ -1,0 +1,10 @@
+dkctl
+Copyright 2026 ideyedi
+
+This product includes software from K9s (https://github.com/derailed/k9s), Copyright Authors of K9s, licensed under the Apache License 2.0, with modifications described in PATCHES.md of the fork.
+
+This product includes software from the Kubernetes project (kubectl, client-go and related modules), Copyright The Kubernetes Authors, licensed under the Apache License 2.0.
+
+Portions of internal/eksauth are derived from aws-iam-authenticator (https://github.com/kubernetes-sigs/aws-iam-authenticator), Copyright The Kubernetes Authors, licensed under the Apache License 2.0.
+
+Third-party licenses and notices are listed in THIRD_PARTY_LICENSES/.

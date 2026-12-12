@@ -1,0 +1,6 @@
+/bin/
+/dist/
+/THIRD_PARTY_LICENSES/
+*.test
+*.out
+.DS_Store
