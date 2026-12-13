@@ -45,7 +45,7 @@ func ParseExecInfo(v string) (ExecInfo, error) {
 	}
 	if raw.APIVersion != "" {
 		if !strings.HasPrefix(raw.APIVersion, "client.authentication.k8s.io/") {
-			return info, fmt.Errorf("%s의 apiVersion %q를 지원하지 않습니다", EnvExecInfo, raw.APIVersion)
+			return info, fmt.Errorf("%s의 apiVersion을 지원하지 않습니다: %q", EnvExecInfo, raw.APIVersion)
 		}
 		info.APIVersion = raw.APIVersion
 	}

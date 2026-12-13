@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -148,8 +149,8 @@ func TestExecInfoAndCredentialOutput(t *testing.T) {
 	if err != nil || info.APIVersion != "client.authentication.k8s.io/v1beta1" || info.Interactive == nil || *info.Interactive {
 		t.Fatalf("%+v %v", info, err)
 	}
-	if _, err := ParseExecInfo(`{"apiVersion":"foo/v1"}`); err == nil {
-		t.Fatal("expected error for foreign apiVersion")
+	if _, err := ParseExecInfo(`{"apiVersion":"foo/v1"}`); err == nil || err.Error() != `KUBERNETES_EXEC_INFO의 apiVersion을 지원하지 않습니다: "foo/v1"` {
+		t.Fatalf("foreign apiVersion: %v", err)
 	}
 	if _, err := ParseExecInfo(`{`); err == nil {
 		t.Fatal("expected error for bad json")
@@ -311,9 +312,13 @@ func TestCacheProtection(t *testing.T) {
 		if err := os.Chmod(path, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		tok, err := newIssuer(p, io.Discard).Token(context.Background(), req)
+		var stderr bytes.Buffer
+		tok, err := newIssuer(p, &stderr).Token(context.Background(), req)
 		if err != nil || tok.FromCache {
 			t.Fatalf("0644 cache must be ignored: %v", err)
+		}
+		if got := stderr.String(); got != "경고: 안전하지 않은 캐시 파일을 무시했습니다: "+path+"\n" {
+			t.Fatalf("stderr %q", got)
 		}
 		if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
 			t.Fatalf("expected the insecure file to be replaced by a 0600 file: %v", err)
@@ -362,6 +367,76 @@ func TestCacheProtection(t *testing.T) {
 			t.Fatal("cache must not be written in an insecure directory")
 		}
 	})
+	t.Run("insecure-home", func(t *testing.T) {
+		p := isolate(t)
+		if err := os.MkdirAll(p.Root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p.Root, 0o777); err != nil { //nolint:gosec // the insecure home under test
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		if _, err := newIssuer(p, &stderr).Token(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(stderr.String(), "dkctl 홈 디렉터리가 안전하지 않아") || !strings.Contains(stderr.String(), "kubeconfig의 exec 명령과 k9s 플러그인") {
+			t.Fatalf("expected a home warning, got %q", stderr.String())
+		}
+		// Nothing is created inside an unsafe home.
+		if _, err := os.Lstat(p.CacheDir()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cache dir created in an insecure home: %v", err)
+		}
+	})
+	t.Run("symlinked-cache-dir", func(t *testing.T) {
+		p := isolate(t)
+		elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+		if err := os.MkdirAll(elsewhere, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(p.Root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(elsewhere, p.CacheDir()); err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		if _, err := newIssuer(p, &stderr).Token(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(stderr.String(), "캐시 디렉터리가 심볼릭 링크라") {
+			t.Fatalf("expected a symlink warning, got %q", stderr.String())
+		}
+		if ents, _ := os.ReadDir(elsewhere); len(ents) != 0 {
+			t.Fatalf("cache written through the symlink: %v", ents)
+		}
+	})
+	// A symlinked cache/eks or cache/aws is refused like cache/ itself.
+	for _, sub := range []string{"eks", "aws"} {
+		t.Run("symlinked-cache-"+sub, func(t *testing.T) {
+			p := isolate(t)
+			elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+			if err := os.MkdirAll(elsewhere, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(p.CacheDir(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(p.CacheDir(), sub)
+			if err := os.Symlink(elsewhere, link); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+			var stderr bytes.Buffer
+			if _, err := newIssuer(p, &stderr).Token(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			if want := "경고: 캐시 디렉터리가 심볼릭 링크라 토큰·자격증명 캐시를 쓰지 않습니다: " + link + "\n"; !strings.Contains(stderr.String(), want) {
+				t.Fatalf("expected %q, got %q", want, stderr.String())
+			}
+			if ents, _ := os.ReadDir(elsewhere); len(ents) != 0 {
+				t.Fatalf("cache written through the symlink: %v", ents)
+			}
+		})
+	}
 }
 
 // shortCfgLoader returns static-looking credentials with the given
@@ -380,21 +455,24 @@ func shortCfgLoader(t *testing.T, lifetimes ...time.Duration) (LoadConfigFunc, *
 }
 
 func TestCredentialExpiryBoundaries(t *testing.T) {
-	req := Request{EKSName: testEKSName, Region: testRegion, Profile: "static", Cluster: "prod"}
 	cases := []struct {
 		name      string
+		profile   string
 		lifetimes []time.Duration
-		wantErr   bool
+		wantErr   string
 		wantLoads int
 	}{
-		{"3m-ok", []time.Duration{3*time.Minute + 5*time.Second}, false, 1},
-		{"2m-refresh-fails", []time.Duration{2 * time.Minute, 2 * time.Minute}, true, 2},
-		{"1m-refresh-fails", []time.Duration{time.Minute, time.Minute}, true, 2},
-		{"1m-refresh-ok", []time.Duration{time.Minute, time.Hour}, false, 2},
+		{"3m-ok", "static", []time.Duration{3*time.Minute + 5*time.Second}, "", 1},
+		{"2m-refresh-fails", "static", []time.Duration{2 * time.Minute, 2 * time.Minute}, "AWS 자격증명의 남은 유효시간이 너무 짧습니다(1", 2},
+		{"1m-refresh-fails", "static", []time.Duration{time.Minute, time.Minute}, "AWS 자격증명의 남은 유효시간이 너무 짧습니다(", 2},
+		{"1m-refresh-ok", "static", []time.Duration{time.Minute, time.Hour}, "", 2},
+		{"expired", "static", []time.Duration{-time.Minute, -time.Minute}, "AWS 자격증명의 남은 유효시간이 너무 짧습니다(0초). 'dkctl login prod --rw'로 다시 로그인하세요.", 2},
+		{"sso-refresh-fails", "sso-legacy", []time.Duration{2 * time.Minute, 2 * time.Minute}, "초). 'dkctl login prod --rw'로 다시 로그인하세요.", 2},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p := isolate(t)
+			req := Request{EKSName: testEKSName, Region: testRegion, Profile: c.profile, Cluster: "prod", RW: true}
 			load, calls := shortCfgLoader(t, c.lifetimes...)
 			iss := newIssuer(p, io.Discard)
 			iss.LoadConfig = load
@@ -402,9 +480,19 @@ func TestCredentialExpiryBoundaries(t *testing.T) {
 			if *calls != c.wantLoads {
 				t.Errorf("config loads=%d want %d", *calls, c.wantLoads)
 			}
-			if c.wantErr {
-				if !errors.Is(err, ErrCredsTooShort) || !strings.Contains(err.Error(), "dkctl login prod") || !strings.Contains(err.Error(), "남은 유효시간이 너무 짧습니다") {
-					t.Fatalf("want too-short error, got %v", err)
+			if c.wantErr != "" {
+				if !errors.Is(err, ErrCredsTooShort) || !strings.Contains(err.Error(), c.wantErr) {
+					t.Fatalf("want too-short error with %q, got %v", c.wantErr, err)
+				}
+				// Spec 6.1.4's sentence comes first, verbatim.
+				msg := err.Error()
+				if !regexp.MustCompile(`^AWS 자격증명의 남은 유효시간이 너무 짧습니다\(\d+초\)\. 'dkctl login prod --rw'로 다시 로그인하세요\.`).MatchString(msg) {
+					t.Fatalf("not the spec message: %s", msg)
+				}
+				// dkctl login does not refresh static or credential_process
+				// credentials: a second line points at the credential source.
+				if hasSource := strings.Contains(msg, "\n이 프로필은 자격증명 공급원(정적 키, credential_process 등)에서"); hasSource != (c.profile == "static") {
+					t.Fatalf("credential source line for %s: %s", c.profile, msg)
 				}
 				return
 			}
@@ -418,6 +506,22 @@ func TestCredentialExpiryBoundaries(t *testing.T) {
 	}
 }
 
+func TestLoginHint(t *testing.T) {
+	for _, c := range []struct {
+		req  Request
+		want string
+	}{
+		{Request{EKSName: "prod-eks", Cluster: "prod"}, "dkctl login prod"},
+		{Request{EKSName: "prod-eks", Cluster: "prod", RW: true}, "dkctl login prod --rw"},
+		// Old kubeconfigs carry no dkctl cluster name: never the EKS name.
+		{Request{EKSName: "prod-eks", RW: true}, "dkctl login <cluster>"},
+	} {
+		if got := c.req.loginHint(); got != c.want {
+			t.Errorf("%+v: %q want %q", c.req, got, c.want)
+		}
+	}
+}
+
 func TestProfileErrors(t *testing.T) {
 	p := isolate(t)
 	iss := newIssuer(p, io.Discard)
@@ -426,7 +530,7 @@ func TestProfileErrors(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	_, err = iss.Token(context.Background(), Request{EKSName: testEKSName, Region: testRegion, Profile: "broken-source"})
-	if !errors.Is(err, ErrProfileNotFound) || !strings.Contains(err.Error(), "source_profile 'no-such-profile'") {
+	if !errors.Is(err, ErrProfileNotFound) || err.Error() != "AWS 프로필 'broken-source'의 source_profile 'no-such-profile'가 없습니다. 'dkctl auth profiles'로 필요한 프로필을 확인하세요." {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -456,6 +560,14 @@ func TestMFANonInteractive(t *testing.T) {
 	_, err := iss.Token(context.Background(), Request{EKSName: testEKSName, Region: testRegion, Profile: "role-mfa", Cluster: "prod"})
 	if !errors.Is(err, ErrMFARequired) || err.Error() != "MFA 입력이 필요하지만 대화형 터미널이 아닙니다. 먼저 'dkctl login prod'를 실행하세요." {
 		t.Fatalf("got %v", err)
+	}
+	_, err = iss.Token(context.Background(), Request{EKSName: testEKSName, Region: testRegion, Profile: "role-mfa", Cluster: "prod", RW: true})
+	if !errors.Is(err, ErrMFARequired) || err.Error() != "MFA 입력이 필요하지만 대화형 터미널이 아닙니다. 먼저 'dkctl login prod --rw'를 실행하세요." {
+		t.Fatalf("rw: got %v", err)
+	}
+	_, err = iss.Token(context.Background(), Request{EKSName: testEKSName, Region: testRegion, Profile: "role-mfa"})
+	if !errors.Is(err, ErrMFARequired) || err.Error() != "MFA 입력이 필요하지만 대화형 터미널이 아닙니다. 먼저 'dkctl login <cluster>'를 실행하세요." {
+		t.Fatalf("without cluster: got %v", err)
 	}
 	if n := len(srv.AssumeRoleCalls()); n != 0 {
 		t.Fatalf("AssumeRole must not be called, got %d", n)
@@ -530,8 +642,16 @@ func TestMFAPromptTimeout(t *testing.T) {
 		t.Fatalf("expected timeout, got %v", err)
 	}
 	p.stdin = strings.NewReader("\n")
-	if _, err := p.Token(); err == nil {
-		t.Fatal("empty code must fail")
+	if _, err := p.Token(); err == nil || err.Error() != "MFA 코드가 비어 있습니다. 다시 실행하세요." {
+		t.Fatalf("empty code must fail: %v", err)
+	}
+	stderr.Reset()
+	p.stdin = strings.NewReader("")
+	if _, err := p.Token(); err == nil || err.Error() != "MFA 코드를 읽을 수 없습니다: EOF" {
+		t.Fatalf("EOF: %v", err)
+	}
+	if !strings.HasSuffix(stderr.String(), ": \n") {
+		t.Fatalf("^D must end the prompt line: %q", stderr.String())
 	}
 	p.stdin = strings.NewReader(" 000111 \n")
 	if code, err := p.Token(); err != nil || code != "000111" {
@@ -557,5 +677,89 @@ func TestClearTargets(t *testing.T) {
 	}
 	if _, err := os.Stat(p.CacheDir()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("cache dir not removed")
+	}
+}
+
+// TestClearAllSymlinkedCacheDir: removing only the link would leave the
+// tokens in its target, so ClearAll must fail and name the target.
+func TestClearAllSymlinkedCacheDir(t *testing.T) {
+	p := isolate(t)
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	tok := filepath.Join(elsewhere, "eks", "x.json")
+	if err := os.MkdirAll(filepath.Dir(tok), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tok, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(p.Root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, p.CacheDir()); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	err := ClearAll(p)
+	real, _ := filepath.EvalSymlinks(elsewhere)
+	if err == nil || !strings.Contains(err.Error(), "심볼릭 링크라 지우지 않았습니다") || !strings.Contains(err.Error(), real) {
+		t.Fatalf("want symlink error naming %s, got %v", real, err)
+	}
+	if _, err := os.Stat(tok); err != nil {
+		t.Fatal("target contents must not be touched")
+	}
+}
+
+// TestClearSymlinkedCacheSubdir: a symlinked cache/eks (or aws/kube) is
+// refused like cache/ itself; nothing is removed, so a failed clear never
+// leaves some caches gone and the linked tokens in place.
+func TestClearSymlinkedCacheSubdir(t *testing.T) {
+	for _, sub := range []string{"eks", "aws", "kube"} {
+		t.Run(sub, func(t *testing.T) {
+			p := isolate(t)
+			req := Request{EKSName: testEKSName, Region: testRegion, Profile: "static"}
+			elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+			tok := filepath.Join(elsewhere, "x.json")
+			if err := os.MkdirAll(elsewhere, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(tok, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range []string{p.EKSCacheDir(), p.AWSCacheDir(), p.KubeCacheDir()} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var kept string
+			if sub != "eks" {
+				kept = writeTokenCache(t, p, req, time.Now().Add(time.Hour), nil)
+			}
+			link := filepath.Join(p.CacheDir(), sub)
+			if err := os.RemoveAll(link); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(elsewhere, link); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+			real, _ := filepath.EvalSymlinks(elsewhere)
+			want := "캐시 디렉터리가 심볼릭 링크라 지우지 않았습니다: " + link + " -> " + real
+			if err := ClearAll(p); err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Fatalf("ClearAll: want %q, got %v", want, err)
+			}
+			n, err := ClearTargets(p, []CacheTarget{{Profile: "static", EKSName: testEKSName, Region: testRegion}})
+			if n != 0 || err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Fatalf("ClearTargets: n=%d err=%v", n, err)
+			}
+			if _, err := os.Stat(tok); err != nil {
+				t.Fatal("link target contents must not be touched")
+			}
+			if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("link removed: %v", err)
+			}
+			if kept != "" {
+				if _, err := os.Stat(kept); err != nil {
+					t.Fatal("nothing may be removed when the clear is refused")
+				}
+			}
+		})
 	}
 }
