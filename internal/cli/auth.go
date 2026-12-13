@@ -9,6 +9,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/spf13/cobra"
+
+	"github.com/ideyedi/dkctl/internal/standard"
 )
 
 func init() { register(newAuthCmd) }
@@ -19,7 +21,7 @@ var authSubcommands []func(app *App) *cobra.Command
 func newAuthCmd(app *App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "auth",
-		Short: "AWS 인증 상태 확인",
+		Short: "AWS 인증 상태를 확인합니다",
 	}
 	cmd.AddCommand(newAuthWhoamiCmd(app))
 	for _, b := range authSubcommands {
@@ -51,6 +53,13 @@ func newAuthWhoamiCmd(app *App) *cobra.Command {
 			}
 			fmt.Fprintf(app.Out, "Profile: %s\nAccount: %s\nArn:     %s\nUserId:  %s\n",
 				t.Profile, aws.ToString(out.Account), aws.ToString(out.Arn), aws.ToString(out.UserId))
+			// The synced catalog is optional here: without it there is
+			// nothing to compare with.
+			if ld, err := standard.LoadCurrent(p); err == nil && ld.Catalog != nil {
+				if w := accountMismatchWarning(ld.Catalog.Find(t.Cluster), aws.ToString(out.Account)); w != "" {
+					fmt.Fprintln(app.ErrOut, w)
+				}
+			}
 			return nil
 		},
 	}

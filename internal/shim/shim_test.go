@@ -209,19 +209,38 @@ func TestCheckStale(t *testing.T) {
 func TestUninstall(t *testing.T) {
 	fakeExe(t)
 	p := paths(t)
-	// Nothing installed: no error.
-	if err := Uninstall(p); err != nil {
-		t.Fatal(err)
+	// Nothing installed: no error, nothing removed.
+	if removed, err := Uninstall(p); err != nil || removed {
+		t.Fatalf("removed=%v err=%v", removed, err)
 	}
 	if _, err := Install(p); err != nil {
 		t.Fatal(err)
 	}
-	if err := Uninstall(p); err != nil {
-		t.Fatal(err)
+	if removed, err := Uninstall(p); err != nil || !removed {
+		t.Fatalf("removed=%v err=%v", removed, err)
 	}
 	for _, f := range []string{p.ShimPath(), p.ShimMeta()} {
 		if _, err := os.Lstat(f); !os.IsNotExist(err) {
 			t.Fatalf("%s still exists: %v", f, err)
+		}
+	}
+}
+
+func TestOnPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bin")
+	sep := string(os.PathListSeparator)
+	for _, c := range []struct {
+		path string
+		want bool
+	}{
+		{"", false},
+		{"/usr/bin" + sep + "/bin", false},
+		{"/usr/bin" + sep + dir, true},
+		{dir + string(filepath.Separator) + sep + "/bin", true},
+		{sep + dir + sep, true},
+	} {
+		if got := OnPath(c.path, dir); got != c.want {
+			t.Errorf("OnPath(%q) = %v, want %v", c.path, got, c.want)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ideyedi/dkctl/internal/home"
@@ -162,5 +163,51 @@ func TestApplyKubeconfigChainSkipped(t *testing.T) {
 				t.Fatalf("dkctl kubeconfig should not be created: %v", err)
 			}
 		})
+	}
+}
+
+// An unknown DKCTL_KUBECONFIG_MODE value is ignored (the chain is used) with
+// one stderr warning per process; empty and "passthrough" do not warn.
+func TestPassthroughUnknownModeWarnsOnce(t *testing.T) {
+	var buf strings.Builder
+	oldOut := modeWarnOut
+	modeWarnOut = &buf
+	t.Cleanup(func() { modeWarnOut = oldOut; modeWarnOnce = sync.Once{} })
+
+	for _, tc := range []struct {
+		mode string
+		want bool
+	}{{"", false}, {"passthrough", true}} {
+		modeWarnOnce = sync.Once{}
+		t.Setenv(EnvKubeconfigMode, tc.mode)
+		if got := Passthrough(); got != tc.want || buf.Len() != 0 {
+			t.Fatalf("%q: %v, warning %q", tc.mode, got, buf.String())
+		}
+	}
+
+	modeWarnOnce = sync.Once{}
+	t.Setenv(EnvKubeconfigMode, "Passthrough")
+	for range 2 {
+		if Passthrough() {
+			t.Fatal("an unknown value must not enable passthrough")
+		}
+	}
+	want := "경고: DKCTL_KUBECONFIG_MODE=\"Passthrough\" 값은 알 수 없어 무시하고 dkctl KUBECONFIG 체인을 씁니다(지원 값: passthrough)\n"
+	if buf.String() != want {
+		t.Fatalf("warning:\n%q\nwant\n%q", buf.String(), want)
+	}
+
+	// The chain is applied as without the variable, and no second warning.
+	p, uh := setupHome(t)
+	writeFile(t, filepath.Join(uh, ".kube", "config"), "x")
+	t.Setenv("KUBECONFIG", "")
+	if err := ApplyKubeconfigChain(p, []string{"get"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("KUBECONFIG"); !strings.HasPrefix(got, p.Kubeconfig()) {
+		t.Fatalf("KUBECONFIG %q", got)
+	}
+	if buf.String() != want {
+		t.Fatalf("warned more than once:\n%s", buf.String())
 	}
 }

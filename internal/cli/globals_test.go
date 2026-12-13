@@ -6,6 +6,7 @@ package cli
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -82,12 +83,16 @@ func TestStripGlobalFlagsMissingValue(t *testing.T) {
 		if rest != nil {
 			t.Errorf("%q: rest %q", in, rest)
 		}
+		// One line naming the flag, e.g. "--home 플래그 값이 없습니다".
+		if msg := err.Error(); strings.Contains(msg, "\n") || !strings.HasPrefix(msg, "--") || !strings.HasSuffix(msg, " "+ErrMissingFlagValue.Error()) {
+			t.Errorf("%q: message %q", in, msg)
+		}
 	}
 }
 
 func TestRootEmptyHomeFlagIsUsageError(t *testing.T) {
-	_, _, code := run(t, "--home=", "version")
-	if code != 1 {
-		t.Fatalf("code %d", code)
+	_, errOut, code := run(t, "--home=", "version")
+	if code != 1 || errOut != "--home 플래그 값이 없습니다" {
+		t.Fatalf("code %d err %q", code, errOut)
 	}
 }

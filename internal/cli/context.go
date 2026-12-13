@@ -26,6 +26,7 @@ import (
 	"github.com/ideyedi/dkctl/internal/eksauth"
 	"github.com/ideyedi/dkctl/internal/home"
 	"github.com/ideyedi/dkctl/internal/kubeconfig"
+	"github.com/ideyedi/dkctl/internal/logx"
 	"github.com/ideyedi/dkctl/internal/standard"
 	"github.com/ideyedi/dkctl/internal/userconfig"
 )
@@ -63,8 +64,16 @@ func interactivePreamble(p home.Paths, stderr io.Writer, stale bool) {
 
 // recoverStandard runs the interrupted-sync recovery (6.2.6); its notices,
 // including the 'dkctl config apply' advice after a rollback, go to stderr.
+// A standard/.lock that is not a regular file is only logged: the
+// commands that need the lock (sync, apply, use, tui auto-apply) report it
+// as their error, so it is shown once and not on every other command.
 func recoverStandard(p home.Paths, stderr io.Writer) {
-	if err := standard.Recover(p, stderr); err != nil {
+	err := standard.Recover(p, stderr)
+	switch {
+	case err == nil:
+	case errors.Is(err, standard.ErrLockFileNotRegular):
+		logx.Info("standard recovery skipped", "err", err)
+	default:
 		fmt.Fprintf(stderr, "경고: 표준 설정 복구 실패: %v\n", err)
 	}
 }
@@ -87,7 +96,59 @@ func findCluster(cc *catalog.ClusterCatalog, name string) (*catalog.Cluster, err
 	if c := cc.Find(name); c != nil {
 		return c, nil
 	}
-	return nil, fmt.Errorf("클러스터 %q가 카탈로그에 없습니다. 사용 가능: %s", name, strings.Join(cc.Names(), ", "))
+	return nil, fmt.Errorf("카탈로그에 없는 클러스터입니다: %q. 사용 가능: %s", name, strings.Join(cc.Names(), ", "))
+}
+
+// lookupCluster is findCluster for `dkctl use`/`dkctl login`: when name is
+// a context name (<cluster>-ro/-rw) of a catalog cluster, it suggests the
+// right command.
+func lookupCluster(cc *catalog.ClusterCatalog, name, command string) (*catalog.Cluster, error) {
+	c, err := findCluster(cc, name)
+	if err == nil {
+		return c, nil
+	}
+	for _, m := range []catalog.Mode{catalog.RO, catalog.RW} {
+		base, ok := strings.CutSuffix(name, "-"+string(m))
+		if !ok || cc.Find(base) == nil {
+			continue
+		}
+		hint := "dkctl " + command + " " + base
+		if m == catalog.RW {
+			hint += " --rw"
+		}
+		return nil, fmt.Errorf("%w. 컨텍스트 이름이 아니라 클러스터 이름을 지정하세요: %s", err, hint)
+	}
+	return nil, err
+}
+
+// clusterNameArgs requires exactly one cluster name, with a Korean usage
+// error (cobra.ExactArgs prints "accepts 1 arg(s), received 0").
+func clusterNameArgs(usage string) cobra.PositionalArgs {
+	return func(_ *cobra.Command, args []string) error {
+		switch {
+		case len(args) == 0:
+			return fmt.Errorf("클러스터 이름을 지정하세요: %s (목록: dkctl clusters)", usage)
+		case len(args) > 1:
+			return fmt.Errorf("클러스터 이름은 하나만 지정하세요: %s (받은 인자: %s)", usage, strings.Join(args, " "))
+		}
+		return nil
+	}
+}
+
+// accountMismatchWarning is the stderr line when the authenticated AWS
+// account is not the catalog account of the cluster ("" when they match
+// or either is unknown).
+func accountMismatchWarning(c *catalog.Cluster, account string) string {
+	if c == nil || c.AccountID == "" || account == "" || c.AccountID == account {
+		return ""
+	}
+	return fmt.Sprintf("경고: 클러스터 %s의 계정(%s)과 인증된 계정(%s)이 다릅니다. 프로필 설정을 확인하세요.", c.Name, c.AccountID, account)
+}
+
+// badFlagValue is the error for a flag value outside its allowed set,
+// in the wording of the other flag errors, with the --help hint.
+func badFlagValue(cmd *cobra.Command, flag, value, allowed string) error {
+	return fmt.Errorf("%s 플래그 값이 올바르지 않습니다: %q (%s 중 하나를 지정하세요). '%s --help'로 사용법을 확인하세요", flag, value, allowed, cmd.CommandPath())
 }
 
 func modeOf(rw bool) catalog.Mode {
@@ -120,9 +181,12 @@ func clusterArg(app *App) cobra.CompletionFunc {
 func newUseCmd(app *App) *cobra.Command {
 	var rw bool
 	cmd := &cobra.Command{
-		Use:               "use <cluster> [--rw]",
-		Short:             "current-context를 클러스터의 ro(기본) 또는 rw 컨텍스트로 바꿉니다",
-		Args:              cobra.ExactArgs(1),
+		Use:   "use <cluster> [--rw]",
+		Short: "current-context를 클러스터의 ro(기본) 또는 rw 컨텍스트로 바꿉니다",
+		Example: `  dkctl use alpha        # alpha-ro(읽기전용)로 전환
+  dkctl use alpha --rw   # alpha-rw(쓰기 권한)로 전환
+  dkctl clusters         # 사용할 수 있는 클러스터 목록`,
+		Args:              clusterNameArgs("dkctl use <cluster> [--rw]"),
 		ValidArgsFunction: clusterArg(app),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p, err := app.Paths()
@@ -134,7 +198,7 @@ func newUseCmd(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, err := findCluster(ld.Catalog, args[0])
+			c, err := lookupCluster(ld.Catalog, args[0], "use")
 			if err != nil {
 				return Exit(1, err)
 			}
@@ -148,9 +212,10 @@ func newUseCmd(app *App) *cobra.Command {
 			}
 			ctxName := kubeconfig.ContextName(c.Name, mode)
 
-			l, err := standard.Lock(p, standardLockWait)
+			// Says so on stderr when it has to wait for a sync/apply.
+			l, err := standard.LockNotify(p, standardLockWait, app.ErrOut)
 			if err != nil {
-				return Exit(1, fmt.Errorf("다른 dkctl 작업(sync/apply)이 진행 중입니다. 잠시 후 다시 실행하세요: %w", err))
+				return Exit(1, standard.LockError(err))
 			}
 			defer l.Unlock()
 			if err := setCurrentContext(p.Kubeconfig(), ctxName); err != nil {
@@ -197,10 +262,10 @@ func setCurrentContext(path, ctxName string) error {
 		}
 		cfg, err := clientcmd.Load(existing)
 		if err != nil {
-			return nil, fmt.Errorf("dkctl kubeconfig를 읽을 수 없습니다(%s): %w", path, err)
+			return nil, fmt.Errorf("dkctl kubeconfig를 해석할 수 없습니다: %w. %s", err, kubeconfig.RecoveryHint(path))
 		}
 		if _, ok := cfg.Contexts[ctxName]; !ok {
-			return nil, fmt.Errorf("dkctl kubeconfig에 컨텍스트 %q가 없습니다. 'dkctl config apply'를 실행하세요", ctxName)
+			return nil, fmt.Errorf("dkctl kubeconfig에 이 컨텍스트가 없습니다: %q. 'dkctl config apply'를 실행하세요", ctxName)
 		}
 		if cfg.CurrentContext == ctxName {
 			return nil, errUnchanged
@@ -233,7 +298,7 @@ func newClustersCmd(app *App) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if output != "table" && output != "json" {
-				return Exit(1, fmt.Errorf("-o는 table 또는 json이어야 합니다"))
+				return Exit(1, badFlagValue(cmd, "-o", output, "table, json"))
 			}
 			p, err := app.Paths()
 			if err != nil {
@@ -313,9 +378,11 @@ var lookPath = exec.LookPath
 func newLoginCmd(app *App) *cobra.Command {
 	var rw bool
 	cmd := &cobra.Command{
-		Use:               "login <cluster> [--rw]",
-		Short:             "SSO 로그인(aws sso login 위임) 또는 MFA 자격증명 발급 후 토큰을 미리 받습니다",
-		Args:              cobra.ExactArgs(1),
+		Use:   "login <cluster> [--rw]",
+		Short: "SSO 로그인(aws sso login 위임) 또는 MFA 자격증명 발급 후 토큰을 미리 받습니다",
+		Example: `  dkctl login alpha        # alpha-ro 프로필로 로그인
+  dkctl login alpha --rw   # alpha-rw 프로필로 로그인`,
+		Args:              clusterNameArgs("dkctl login <cluster> [--rw]"),
 		ValidArgsFunction: clusterArg(app),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p, err := app.Paths()
@@ -327,7 +394,7 @@ func newLoginCmd(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, err := findCluster(ld.Catalog, args[0])
+			c, err := lookupCluster(ld.Catalog, args[0], "login")
 			if err != nil {
 				return Exit(1, err)
 			}
@@ -339,7 +406,9 @@ func newLoginCmd(app *App) *cobra.Command {
 			if err != nil {
 				return Exit(1, err)
 			}
-			req := eksauth.Request{EKSName: c.EKSName, Region: c.Region, Profile: profile, Cluster: c.Name}
+			// Login: without a terminal, the MFA error must not send the
+			// user back to this very command.
+			req := eksauth.Request{EKSName: c.EKSName, Region: c.Region, Profile: profile, Cluster: c.Name, RW: rw, Login: true}
 			iss := newIssuer(p, app.ErrOut)
 			iss.Stdin = app.In
 			res, err := iss.ResolveProfile(profile)
@@ -363,7 +432,11 @@ func newLoginCmd(app *App) *cobra.Command {
 					return Exit(1, err)
 				}
 			}
-			if _, err := iss.Token(ctx, req); err != nil {
+			// A new token from the new credentials, not the one cached
+			// from the previous session (6.1.8).
+			fresh := req
+			fresh.Force = true
+			if _, err := iss.Token(ctx, fresh); err != nil {
 				return Exit(1, err)
 			}
 			id, err := iss.CallerIdentity(ctx, req)
@@ -371,6 +444,9 @@ func newLoginCmd(app *App) *cobra.Command {
 				return Exit(1, err)
 			}
 			fmt.Fprintf(app.Out, "로그인 완료: %s (프로필 %s)\n%s\n", kubeconfig.ContextName(c.Name, mode), profile, aws.ToString(id.Arn))
+			if w := accountMismatchWarning(c, aws.ToString(id.Account)); w != "" {
+				fmt.Fprintln(app.ErrOut, w)
+			}
 			return nil
 		},
 	}
@@ -393,7 +469,7 @@ func newAuthProfilesCmd(app *App) *cobra.Command {
 	var example bool
 	cmd := &cobra.Command{
 		Use:   "profiles [--example]",
-		Short: "카탈로그가 요구하는 AWS 프로필과 ~/.aws/config 존재 여부를 점검합니다",
+		Short: "카탈로그가 요구하는 AWS 프로필이 AWS 설정 파일에 있는지와 그 유형을 점검합니다",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			p, err := app.Paths()
@@ -419,16 +495,17 @@ func newAuthProfilesCmd(app *App) *cobra.Command {
 			}
 			tw := tabwriter.NewWriter(app.Out, 0, 4, 2, ' ', 0)
 			fmt.Fprintln(tw, "PROFILE\tUSED-BY\tEXISTS\tKIND")
-			missing := 0
+			missing, broken := 0, 0
 			for _, r := range rows {
 				exists := "yes"
 				if !r.Exists {
-					exists = "NO"
+					exists = "no"
 					missing++
 				}
 				kind := r.Kind
 				if r.Problem != "" {
 					kind = "오류: " + r.Problem
+					broken++
 				}
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", r.Profile, strings.Join(r.Usage, ","), exists, dash(kind))
 			}
@@ -436,7 +513,13 @@ func newAuthProfilesCmd(app *App) *cobra.Command {
 				return err
 			}
 			if missing > 0 {
-				fmt.Fprintf(app.ErrOut, "~/.aws/config에 없는 프로필이 %d개 있습니다. 'dkctl auth profiles --example'로 예시를 확인하세요.\n", missing)
+				f := awsprof.DefaultFiles()
+				fmt.Fprintf(app.ErrOut, "AWS 설정 파일에 없는 프로필이 %d개 있습니다(확인한 파일: %s, %s). 'dkctl auth profiles --example'로 예시를 확인하세요.\n", missing, f.Config, f.Credentials)
+			}
+			if broken > 0 {
+				fmt.Fprintf(app.ErrOut, "사용할 수 없는 프로필이 %d개 있습니다. KIND 열의 오류를 확인하세요.\n", broken)
+			}
+			if missing > 0 || broken > 0 {
 				return Exit(1, nil)
 			}
 			return nil

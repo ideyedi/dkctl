@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/ideyedi/dkctl/internal/fsutil"
@@ -164,15 +165,35 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// Uninstall removes the shim and its metadata.
-func Uninstall(p home.Paths) error {
+// Uninstall removes the shim and its metadata. removed reports whether
+// either file existed and was deleted.
+func Uninstall(p home.Paths) (removed bool, err error) {
 	var errs []error
 	for _, f := range []string{p.ShimPath(), p.ShimMeta()} {
-		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+		switch err := os.Remove(f); {
+		case err == nil:
+			removed = true
+		case !errors.Is(err, os.ErrNotExist):
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	return removed, errors.Join(errs...)
+}
+
+// OnPath reports whether dir is an entry of the PATH list pathEnv
+// (compared after Clean; case-insensitively on Windows).
+func OnPath(pathEnv, dir string) bool {
+	want := filepath.Clean(dir)
+	for _, d := range filepath.SplitList(pathEnv) {
+		if d == "" {
+			continue
+		}
+		got := filepath.Clean(d)
+		if got == want || runtime.GOOS == "windows" && strings.EqualFold(got, want) {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckStale is the cheap check run when invoked as kubectl through the

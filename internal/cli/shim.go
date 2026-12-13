@@ -5,6 +5,7 @@ package cli
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 
@@ -16,7 +17,7 @@ func init() { register(newShimCmd) }
 func newShimCmd(app *App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "shim",
-		Short: "~/.dkctl/bin/kubectl shim 관리",
+		Short: "~/.dkctl/bin/kubectl shim을 설치하거나 삭제합니다",
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "install",
@@ -32,7 +33,9 @@ func newShimCmd(app *App) *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(app.Out, "kubectl shim 설치: %s\n", path)
-			fmt.Fprintf(app.Out, "PATH에 %s를 추가하려면 'dkctl env' 출력을 셸 설정에 넣으세요.\n", p.BinDir())
+			if !shim.OnPath(os.Getenv("PATH"), p.BinDir()) {
+				fmt.Fprintf(app.Out, "PATH에 다음 경로를 추가하려면 'dkctl env' 출력을 셸 설정에 넣으세요: %s\n", p.BinDir())
+			}
 			return nil
 		},
 	}, &cobra.Command{
@@ -44,8 +47,13 @@ func newShimCmd(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := shim.Uninstall(p); err != nil {
+			removed, err := shim.Uninstall(p)
+			if err != nil {
 				return err
+			}
+			if !removed {
+				fmt.Fprintln(app.Out, "설치된 shim이 없습니다.")
+				return nil
 			}
 			fmt.Fprintln(app.Out, "kubectl shim을 삭제했습니다.")
 			return nil

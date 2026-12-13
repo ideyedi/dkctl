@@ -29,6 +29,9 @@ type PluginHandler struct {
 	EnsureShim func() (string, error)
 	// Stderr receives warnings.
 	Stderr io.Writer
+	// BeforeExecute, if set, runs once a plugin was found, before it is
+	// executed.
+	BeforeExecute func()
 	// exit is os.Exit (replaceable in tests).
 	exit func(int)
 	// goos is runtime.GOOS (replaceable in tests).
@@ -69,6 +72,9 @@ func (h *PluginHandler) stderr() io.Writer {
 
 // Execute implements kcmd.PluginHandler. args does not contain argv[0].
 func (h *PluginHandler) Execute(path string, args, env []string) error {
+	if h.BeforeExecute != nil {
+		h.BeforeExecute()
+	}
 	env = h.PluginEnv(env)
 	goos := h.goos
 	if goos == "" {

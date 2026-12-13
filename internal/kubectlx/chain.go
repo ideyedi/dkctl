@@ -5,9 +5,12 @@ package kubectlx
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/ideyedi/dkctl/internal/fsutil"
 	"github.com/ideyedi/dkctl/internal/home"
@@ -15,6 +18,32 @@ import (
 
 // EnvKubeconfigMode disables the KUBECONFIG chain when set to "passthrough".
 const EnvKubeconfigMode = "DKCTL_KUBECONFIG_MODE"
+
+// ModePassthrough is the only accepted non-empty EnvKubeconfigMode value.
+const ModePassthrough = "passthrough"
+
+var (
+	// modeWarnOut and modeWarnOnce are replaceable in tests.
+	modeWarnOut  io.Writer = os.Stderr
+	modeWarnOnce sync.Once
+)
+
+// Passthrough reports whether DKCTL_KUBECONFIG_MODE=passthrough is set
+// (spec 5.5.3: the KUBECONFIG chain is not set up). Any other non-empty
+// value is not a mode dkctl knows: it is ignored (the chain is used), and
+// a warning saying so is written to stderr once per process, so that a
+// typo such as "Passthrough" does not leave the dkctl contexts active
+// without notice.
+func Passthrough() bool {
+	v := os.Getenv(EnvKubeconfigMode)
+	if v != "" && v != ModePassthrough {
+		modeWarnOnce.Do(func() {
+			fmt.Fprintf(modeWarnOut, "경고: %s=%q 값은 알 수 없어 무시하고 dkctl KUBECONFIG 체인을 씁니다(지원 값: %s)\n",
+				EnvKubeconfigMode, v, ModePassthrough)
+		})
+	}
+	return v == ModePassthrough
+}
 
 // EmptyKubeconfig is written when the dedicated kubeconfig does not exist.
 const EmptyKubeconfig = "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\npreferences: {}\ncurrent-context: \"\"\n"
@@ -100,7 +129,7 @@ func ChainValue(p home.Paths, existing string) string {
 // user passed --kubeconfig or DKCTL_KUBECONFIG_MODE=passthrough. It always
 // makes sure the dedicated kubeconfig exists first.
 func ApplyKubeconfigChain(p home.Paths, args []string) error {
-	if HasKubeconfigFlag(args) || os.Getenv(EnvKubeconfigMode) == "passthrough" {
+	if HasKubeconfigFlag(args) || Passthrough() {
 		return nil
 	}
 	if err := EnsureKubeconfig(p); err != nil {

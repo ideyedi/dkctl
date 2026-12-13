@@ -5,8 +5,12 @@ package cli
 
 import (
 	"fmt"
+	"io"
 
 	"github.com/spf13/cobra"
+
+	"github.com/ideyedi/dkctl/internal/home"
+	"github.com/ideyedi/dkctl/internal/kubeconfig"
 )
 
 // configSubcommands is filled by files that add `dkctl config ...` children.
@@ -20,7 +24,7 @@ func init() {
 func newConfigCmd(app *App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "config",
-		Short: "표준 설정 동기화와 적용",
+		Short: "표준 설정 동기화와 적용 관리",
 	}
 	for _, f := range configSubcommands {
 		cmd.AddCommand(f(app))
@@ -38,7 +42,10 @@ func newConfigPathCmd(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			interactivePreamble(p, app.ErrOut, false)
+			// Read-only: no recovery, so the paths print even when the
+			// home is broken. The kubeconfig command-path warning (6.1.3,
+			// every `config *` command) goes to stderr.
+			stdCommandPathWarning(p, app.ErrOut)
 			rows := [][2]string{
 				{"home", p.Root},
 				{"config", p.UserConfig()},
@@ -55,5 +62,18 @@ func newConfigPathCmd(app *App) *cobra.Command {
 			}
 			return nil
 		},
+	}
+}
+
+// stdCommandPathWarning writes the 6.1.3 warning when the dkctl kubeconfig
+// records another executable than the running one. It only reads the
+// kubeconfig.
+func stdCommandPathWarning(p home.Paths, w io.Writer) {
+	exe, err := kubeconfig.ExecutableFunc()
+	if err != nil {
+		return
+	}
+	if recorded, mismatch := kubeconfig.CommandPathMismatch(p.Kubeconfig(), exe); mismatch {
+		fmt.Fprintln(w, kubeconfig.CommandPathWarning(recorded, exe))
 	}
 }
