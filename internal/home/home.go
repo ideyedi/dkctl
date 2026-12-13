@@ -35,8 +35,23 @@ type Paths struct {
 	Root string
 }
 
+// errNoUserHome is returned when the user home is needed but unknown.
+var errNoUserHome = errors.New("사용자 홈 디렉터리를 찾을 수 없습니다. DKCTL_HOME을 지정하세요")
+
+// ErrNotDir is matched (errors.Is) by the error Resolve returns when the
+// dkctl home exists but is not a directory, or is a dangling symlink.
+var ErrNotDir = errors.New("dkctl 홈이 디렉터리가 아닙니다")
+
+type notDirError struct{ msg string }
+
+func (e *notDirError) Error() string        { return e.msg }
+func (e *notDirError) Is(target error) bool { return target == ErrNotDir }
+
 // Resolve determines the dkctl home. Precedence: flagValue (the --home
-// flag), then $DKCTL_HOME, then <user home>/.dkctl. The result is absolute.
+// flag), then $DKCTL_HOME, then <user home>/.dkctl. A leading "~" (the
+// shell does not expand it after "--home=" or in a quoted DKCTL_HOME) is
+// the user home. The result is absolute. An existing path that is not a
+// directory, or a dangling symlink, is an error.
 func Resolve(flagValue string) (Paths, error) {
 	dir := flagValue
 	if dir == "" {
@@ -45,9 +60,13 @@ func Resolve(flagValue string) (Paths, error) {
 	if dir == "" {
 		uh := UserHome()
 		if uh == "" {
-			return Paths{}, errors.New("사용자 홈 디렉터리를 찾을 수 없습니다. DKCTL_HOME을 지정하세요")
+			return Paths{}, errNoUserHome
 		}
 		dir = filepath.Join(uh, DirName)
+	}
+	dir, err := expandTilde(dir, runtime.GOOS)
+	if err != nil {
+		return Paths{}, err
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -59,7 +78,43 @@ func Resolve(flagValue string) (Paths, error) {
 	if strings.ContainsRune(abs, os.PathListSeparator) {
 		return Paths{}, fmt.Errorf("dkctl 홈 경로에 %q 문자를 쓸 수 없습니다: %s", os.PathListSeparator, abs)
 	}
+	if err := checkDir(abs); err != nil {
+		return Paths{}, err
+	}
 	return Paths{Root: abs}, nil
+}
+
+// expandTilde replaces a leading "~", "~/" (and `~\` on Windows) with the
+// user home. "~user" forms are left alone.
+func expandTilde(dir, goos string) (string, error) {
+	rest, ok := strings.CutPrefix(dir, "~")
+	if !ok {
+		return dir, nil
+	}
+	if rest != "" && rest[0] != '/' && (goos != "windows" || rest[0] != '\\') {
+		return dir, nil
+	}
+	uh := UserHome()
+	if uh == "" {
+		return "", errNoUserHome
+	}
+	return uh + rest, nil
+}
+
+// checkDir rejects a home that exists but is not a directory (following
+// symlinks) and a dangling symlink. A missing path is fine: it is created
+// on first write.
+func checkDir(abs string) error {
+	fi, err := os.Stat(abs) //nolint:gosec // G703: the user names the dkctl home
+	switch {
+	case err == nil && !fi.IsDir():
+		return &notDirError{fmt.Sprintf("dkctl 홈이 디렉터리가 아닙니다: %q. --home 또는 DKCTL_HOME으로 다른 경로를 지정하세요", abs)}
+	case errors.Is(err, os.ErrNotExist):
+		if li, lerr := os.Lstat(abs); lerr == nil && li.Mode()&os.ModeSymlink != 0 { //nolint:gosec // G703: as above
+			return &notDirError{fmt.Sprintf("dkctl 홈이 없는 경로를 가리키는 심볼릭 링크입니다: %q. 링크를 지우거나 --home 또는 DKCTL_HOME으로 다른 경로를 지정하세요", abs)}
+		}
+	}
+	return nil
 }
 
 // MustResolve is Resolve that falls back to a relative ".dkctl" on error.
@@ -115,6 +170,11 @@ func (p Paths) EKSCacheDir() string { return p.join("cache", "eks") }
 // KubeCacheDir is the embedded kubectl discovery/HTTP cache (KUBECACHEDIR),
 // kept under the dkctl home instead of ~/.kube/cache.
 func (p Paths) KubeCacheDir() string { return p.join("cache", "kube") }
+
+// KubeCacheStamp records the directories of the kubectl cache as the last
+// tightening saw them (see fsutil.TightenTreeStamped). It is outside
+// KubeCacheDir.
+func (p Paths) KubeCacheStamp() string { return p.join("cache", ".kube-tightened") }
 
 // AWSCacheDir holds MFA assume-role credential caches.
 func (p Paths) AWSCacheDir() string { return p.join("cache", "aws") }

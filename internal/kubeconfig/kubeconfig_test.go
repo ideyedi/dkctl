@@ -12,12 +12,15 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -135,6 +138,11 @@ func TestFreshGeneration(t *testing.T) {
 	if e.APIVersion != ExecAPIVersion || e.Command != f.exe || !reflect.DeepEqual(e.Args, wantArgs) {
 		t.Fatalf("exec %+v", e)
 	}
+	// Spec 6.1.3 args only, for ro users too (no hint-only extras).
+	wantRO := []string{"eks", "token", "--cluster-name", "beta-eks", "--region", "ap-northeast-2", "--profile", "beta-ro"}
+	if got := cfg.AuthInfos["dkctl-beta-ro"].Exec.Args; !reflect.DeepEqual(got, wantRO) {
+		t.Fatalf("ro exec args %v", got)
+	}
 	if e.InteractiveMode != clientcmdapi.IfAvailableExecInteractiveMode || e.ProvideClusterInfo || e.InstallHint != InstallHint {
 		t.Fatalf("exec flags %+v", e)
 	}
@@ -167,7 +175,7 @@ func TestRegenerationPreservesUserEntriesNamespaceAndCurrent(t *testing.T) {
 	first.AuthInfos["kind-x"] = &clientcmdapi.AuthInfo{Token: "t"}
 	first.Contexts["kind-x"] = &clientcmdapi.Context{Cluster: "kind-x", AuthInfo: "kind-x", Namespace: "ns"}
 	// A stale dkctl entry with an outdated profile must be regenerated.
-	first.AuthInfos["dkctl-alpha-ro"].Exec.Args[len(first.AuthInfos["dkctl-alpha-ro"].Exec.Args)-1] = "old-profile"
+	first.AuthInfos["dkctl-alpha-ro"].Exec.Args[7] = "old-profile"
 	edited, err := clientcmd.Write(*first)
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +211,8 @@ func TestCurrentContextUserFileKept(t *testing.T) {
 	}
 	// Without the user context it is reset with a notice.
 	r = f.gen(t, b, nil)
-	if cfg := load(t, r.Data); cfg.CurrentContext != "alpha-ro" || len(r.Notices) != 1 || !strings.Contains(r.Notices[0], "my-user-ctx") {
+	if cfg := load(t, r.Data); cfg.CurrentContext != "alpha-ro" || len(r.Notices) != 1 ||
+		r.Notices[0] != `현재 컨텍스트를 바꿨습니다: "my-user-ctx" -> alpha-ro. 이전 컨텍스트를 kubeconfig에서 찾을 수 없습니다.` {
 		t.Fatalf("reset: %q %v", cfg.CurrentContext, r.Notices)
 	}
 }
@@ -222,6 +231,11 @@ func TestRemovedClusterIsDeletedAndCurrentReset(t *testing.T) {
 	}
 	if cfg.CurrentContext != "alpha-ro" || len(r.Notices) != 1 {
 		t.Fatalf("current %q notices %v", cfg.CurrentContext, r.Notices)
+	}
+	// Standard <cluster>-ro/-rw contexts of a removed cluster are not
+	// reported as deleted user contexts.
+	if len(r.Warnings) != 0 {
+		t.Fatalf("warnings %v", r.Warnings)
 	}
 }
 
@@ -295,8 +309,102 @@ func TestGenerateErrors(t *testing.T) {
 	if _, err := Generate(Input{Catalog: f.cat, Profiles: map[string]catalog.ResolvedProfiles{}, Executable: f.exe, Home: f.home}); err == nil {
 		t.Fatal("missing profiles accepted")
 	}
-	if _, err := Generate(Input{Catalog: f.cat, Profiles: profiles(f.cat), Executable: f.exe, Home: f.home, Existing: []byte("{{{")}); err == nil {
-		t.Fatal("bad existing accepted")
+	_, err := Generate(Input{Catalog: f.cat, Profiles: profiles(f.cat), Executable: f.exe, Home: f.home, Existing: []byte("{{{")})
+	var pe *ParseError
+	if !errors.As(err, &pe) {
+		t.Fatalf("bad existing: want *ParseError, got %v", err)
+	}
+	// The error tells how to recover: move the file aside, then apply.
+	path := filepath.Join(f.home, "kubeconfig")
+	if pe.Path != path || !strings.HasSuffix(err.Error(), RecoveryHint(path)) {
+		t.Fatalf("recovery hint missing: %v", err)
+	}
+}
+
+// TestRecoveryHint: the hint says what to do in words (no shell command,
+// which would break on paths with spaces and on Windows) and quotes both
+// paths.
+func TestRecoveryHint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "my home", ".dkctl", "kubeconfig")
+	h := RecoveryHint(path)
+	q := func(p string) string {
+		if runtime.GOOS == "windows" {
+			return `"` + p + `"`
+		}
+		return strconv.Quote(p)
+	}
+	want := "이 파일을 다른 이름으로 옮긴 뒤 'dkctl config apply'를 실행해 다시 만드세요(직접 추가했던 항목은 옮겨 둔 파일에서 복사하세요). 옮길 파일: " +
+		q(path) + ", 새 이름: " + q(path+".broken")
+	if h != want {
+		t.Fatalf("got  %s\nwant %s", h, want)
+	}
+	if strings.Contains(h, "mv ") {
+		t.Fatalf("hint must not be a shell command: %s", h)
+	}
+	if got := quotePath(`C:\Users\First Last\.dkctl\kubeconfig`); runtime.GOOS == "windows" && got != `"C:\Users\First Last\.dkctl\kubeconfig"` {
+		t.Fatalf("windows path quoted as %s", got)
+	}
+}
+
+// TestDeletedCustomDkctlContextsWarned: contexts that use a dkctl user
+// under a custom name are dkctl-owned and not recreated (6.1.3); apply says
+// which ones it deleted, and that a deleted current-context was deleted
+// rather than not found.
+func TestDeletedCustomDkctlContextsWarned(t *testing.T) {
+	f := newFixture(t)
+	first := load(t, f.gen(t, nil, nil).Data)
+	first.Contexts["alpha-monitoring"] = &clientcmdapi.Context{Cluster: "dkctl-alpha", AuthInfo: "dkctl-alpha-rw", Namespace: "monitoring"}
+	first.Contexts["mine"] = &clientcmdapi.Context{Cluster: "kind-x", AuthInfo: "kind-x"}
+	first.CurrentContext = "alpha-monitoring"
+	b, err := clientcmd.Write(*first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := f.gen(t, b, nil)
+	cfg := load(t, r.Data)
+	if _, ok := cfg.Contexts["alpha-monitoring"]; ok {
+		t.Fatal("dkctl-owned custom context kept")
+	}
+	if _, ok := cfg.Contexts["mine"]; !ok {
+		t.Fatal("user context dropped")
+	}
+	if len(r.Warnings) != 1 || r.Warnings[0] != `경고: dkctl 사용자를 쓰는 컨텍스트를 삭제했습니다: "alpha-monitoring"(사용자 dkctl-alpha-rw). `+
+		`이 클러스터에 대해 dkctl이 다시 만드는 컨텍스트는 다음뿐입니다: alpha-ro, alpha-rw. namespace만 바꾸려면 'kubectl config set-context --current --namespace=…'를 쓰세요.` {
+		t.Fatalf("warnings %v", r.Warnings)
+	}
+	if cfg.CurrentContext != "alpha-ro" || len(r.Notices) != 1 || r.Notices[0] != `현재 컨텍스트를 바꿨습니다: "alpha-monitoring" -> alpha-ro. 이전 컨텍스트가 삭제되었습니다.` {
+		t.Fatalf("current %q notices %v", cfg.CurrentContext, r.Notices)
+	}
+	// Regenerating again warns no more.
+	if r2 := f.gen(t, r.Data, nil); len(r2.Warnings) != 0 || len(r2.Notices) != 0 {
+		t.Fatalf("second run: %v %v", r2.Warnings, r2.Notices)
+	}
+}
+
+// TestDeletedDkctlContextsWording (#19): the warning names only what is
+// really recreated. A ro-only cluster gets only <cluster>-ro, and a user
+// whose cluster left the standard gets nothing recreated.
+func TestDeletedDkctlContextsWording(t *testing.T) {
+	f := newFixture(t)
+	first := load(t, f.gen(t, nil, nil).Data)
+	first.Contexts["beta-view"] = &clientcmdapi.Context{Cluster: "dkctl-beta", AuthInfo: "dkctl-beta-ro"}
+	first.Contexts["gone-ctx"] = &clientcmdapi.Context{Cluster: "dkctl-gone", AuthInfo: "dkctl-gone-ro"}
+	b, err := clientcmd.Write(*first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := f.gen(t, b, nil)
+	want := []string{
+		`경고: dkctl 사용자를 쓰는 컨텍스트를 삭제했습니다: "beta-view"(사용자 dkctl-beta-ro). 이 클러스터에 대해 dkctl이 다시 만드는 컨텍스트는 다음뿐입니다: beta-ro. namespace만 바꾸려면 'kubectl config set-context --current --namespace=…'를 쓰세요.`,
+		`경고: 표준에서 빠진 클러스터의 dkctl 사용자를 쓰던 컨텍스트를 삭제했습니다: "gone-ctx"(클러스터 gone, 사용자 dkctl-gone-ro).`,
+	}
+	if strings.Join(r.Warnings, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("warnings\n%s\nwant\n%s", strings.Join(r.Warnings, "\n"), strings.Join(want, "\n"))
+	}
+	for _, w := range r.Warnings {
+		if strings.Contains(w, "gone-ro") && strings.Contains(w, "다시 만드") {
+			t.Fatalf("nothing is recreated for a cluster outside the standard: %s", w)
+		}
 	}
 }
 
@@ -353,6 +461,10 @@ func TestWriteAndReadExecCommand(t *testing.T) {
 	}
 	if rec, mismatch := CommandPathMismatch(path, "/other/dkctl"); !mismatch || rec != f.exe {
 		t.Fatal("mismatch not detected")
+	}
+	// No Korean particle directly follows a variable path.
+	if w := CommandPathWarning(f.exe, "/other/dkctl"); !strings.Contains(w, "(기록: "+f.exe+", 현재: /other/dkctl).") {
+		t.Fatalf("warning %q", w)
 	}
 	if !strings.Contains(CommandPathWarning(f.exe, "/other/dkctl"), "dkctl config apply") {
 		t.Fatal("warning text")
@@ -448,4 +560,44 @@ func keys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// TestCurrentContextNoticeWording: the current-context notices never put a
+// Korean particle right after a context name, whose form (를/을, 로/으로,
+// 가/이) would depend on the name. Covers the set, change and clear forms.
+func TestCurrentContextNoticeWording(t *testing.T) {
+	f := newFixture(t)
+	first := load(t, f.gen(t, nil, nil).Data)
+	first.CurrentContext = "beta-ro"
+	b, _ := clientcmd.Write(*first)
+	f.cat.Clusters = nil // every cluster removed: the current context is cleared
+	r := f.gen(t, b, nil)
+	if cfg := load(t, r.Data); cfg.CurrentContext != "" {
+		t.Fatalf("current %q", cfg.CurrentContext)
+	}
+	want := `현재 컨텍스트를 비웠습니다: "beta-ro". 이전 컨텍스트를 kubeconfig에서 찾을 수 없습니다.`
+	if len(r.Notices) != 1 || r.Notices[0] != want {
+		t.Fatalf("notices %q, want %q", r.Notices, want)
+	}
+	particle := regexp.MustCompile(`(beta-ro|alpha-ro|"[^"]*")(을|를|이|가|로|으로|은|는|와|과)`)
+	for _, n := range r.Notices {
+		if particle.MatchString(n) {
+			t.Fatalf("particle after a context name: %q", n)
+		}
+	}
+}
+
+// A held lock times out with the lock path at the end of the sentence.
+func TestWriteLockTimeoutMessage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(lockName(path), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := LockTimeout
+	LockTimeout = 0
+	t.Cleanup(func() { LockTimeout = old })
+	err := Write(path, []byte("x"))
+	if err == nil || !strings.HasPrefix(err.Error(), "kubeconfig 잠금 파일을 얻지 못했습니다: "+lockName(path)+" (") {
+		t.Fatalf("got %v", err)
+	}
 }

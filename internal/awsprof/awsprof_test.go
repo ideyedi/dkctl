@@ -179,3 +179,13 @@ func TestDepthLimit(t *testing.T) {
 		t.Fatalf("short chain: %v %+v", err, r)
 	}
 }
+
+// The placeholder ends each message so no particle has to follow a name.
+func TestProfileNotFoundErrorMessage(t *testing.T) {
+	if got := (&ProfileNotFoundError{Profile: "nope"}).Error(); got != "AWS 프로필이 없습니다: nope" {
+		t.Errorf("missing: %q", got)
+	}
+	if got := (&ProfileNotFoundError{Profile: "base", Source: "dev"}).Error(); got != "AWS 프로필 'dev'의 source_profile이 없습니다: base" {
+		t.Errorf("source: %q", got)
+	}
+}

@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strings"
 
+	k9scmd "github.com/derailed/k9s/cmd"
+
 	"github.com/ideyedi/dkctl/internal/catalog"
 	"github.com/ideyedi/dkctl/internal/fsutil"
 	"github.com/ideyedi/dkctl/internal/home"
@@ -143,7 +145,7 @@ func Render(o RenderOptions) (*RenderResult, error) {
 		res.Warnings = append(res.Warnings, warn)
 	}
 
-	outputs, err := buildOutputs(o)
+	outputs, err := buildOutputs(o, res)
 	if err != nil {
 		return nil, err
 	}
@@ -344,9 +346,50 @@ func ManagedCount(k9sDir string) int {
 	return len(m.Files) + len(m.Partial)
 }
 
+// globalKinds maps each global file to its k9s schema kind and the only
+// top-level key k9s reads from it.
+var globalKinds = map[string]struct{ kind, top string }{
+	ConfigFile:  {"config", "k9s"},
+	HotkeysFile: {"hotkeys", "hotKeys"},
+	AliasesFile: {"aliases", "aliases"},
+	ViewsFile:   {"views", "views"},
+}
+
+// validateConfig checks a rendered document against the k9s schema of kind.
+// Tests may replace it.
+var validateConfig = k9scmd.ValidateConfig
+
+// overrideRejected is the warning for a personal override that makes a
+// rendered file fail the k9s schema; the standard-only content is used.
+func overrideRejected(file string, err error) string {
+	return fmt.Sprintf("경고: 개인 오버라이드를 적용하지 않고 표준 설정만 씁니다(%s): k9s 스키마 검증 실패: %s", file, joinLines(err.Error()))
+}
+
+// joinLines turns a multi-line (errors.Join) message into one line.
+func joinLines(s string) string {
+	var parts []string
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			parts = append(parts, l)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// warnUnknownTopKeys warns about top-level keys of an override file that
+// k9s does not read (for example hotkeys instead of hotKeys).
+func warnUnknownTopKeys(res *RenderResult, file string, doc map[string]any, top string) {
+	for _, k := range sortedKeys(doc) {
+		if k != top {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("경고: 개인 오버라이드에 k9s가 읽지 않는 최상위 키가 있습니다: %q (%s). 올바른 최상위 키: %q", k, file, top))
+		}
+	}
+}
+
 // buildOutputs computes every fully managed file (relative slash path ->
-// content).
-func buildOutputs(o RenderOptions) (map[string][]byte, error) {
+// content). Personal overrides that make a file fail the k9s schema are
+// dropped for that file with a warning in res.
+func buildOutputs(o RenderOptions, res *RenderResult) (map[string][]byte, error) {
 	out := map[string][]byte{}
 
 	// Global files.
@@ -362,16 +405,39 @@ func buildOutputs(o RenderOptions) (map[string][]byte, error) {
 		if !stdOK && !ovOK && name != ConfigFile {
 			continue
 		}
-		merged := DeepMerge(std, ov)
-		if name == ConfigFile {
-			if o.Standard != nil && o.Standard.K9s.DefaultSkin != "" && getString(merged, "k9s", "ui", "skin") == "" {
-				setPath(merged, o.Standard.K9s.DefaultSkin, "k9s", "ui", "skin")
+		render := func(over map[string]any) ([]byte, error) {
+			merged := DeepMerge(std, over)
+			if name == ConfigFile {
+				if o.Standard != nil && o.Standard.K9s.DefaultSkin != "" && getString(merged, "k9s", "ui", "skin") == "" {
+					setPath(merged, o.Standard.K9s.DefaultSkin, "k9s", "ui", "skin")
+				}
+				ApplyForcedKeys(merged)
 			}
-			ApplyForcedKeys(merged)
+			return marshal(merged)
 		}
-		bb, err := marshal(merged)
+		bb, err := render(ov)
 		if err != nil {
 			return nil, err
+		}
+		if ovOK {
+			gk := globalKinds[name]
+			ovFile := filepath.Join(o.OverridesDir, name)
+			warnUnknownTopKeys(res, ovFile, ov, gk.top)
+			if verr := validateConfig(gk.kind, bb); verr != nil {
+				base, err := render(nil)
+				if err != nil {
+					return nil, err
+				}
+				// Blame the override only when the standard alone is valid
+				// (the standard itself is validated by sync) or absent.
+				if !stdOK || validateConfig(gk.kind, base) == nil {
+					res.Warnings = append(res.Warnings, overrideRejected(ovFile, verr))
+					if !stdOK && name != ConfigFile {
+						continue
+					}
+					bb = base
+				}
+			}
 		}
 		out[name] = bb
 	}
@@ -381,24 +447,41 @@ func buildOutputs(o RenderOptions) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	renderPlugins := func(pm map[string]any) ([]byte, error) {
+		filtered, err := FilterPluginsByOS(pm, o.GOOS)
+		if err != nil {
+			return nil, err
+		}
+		return marshal(map[string]any{"plugins": filtered})
+	}
 	ovDoc, ovOK, err := readYAMLFile(o.OverridesDir, PluginsFile)
 	if err != nil {
 		return nil, err
 	}
 	if ovOK {
-		ovPlugins, err := pluginsMap(ovDoc, filepath.Join(o.OverridesDir, PluginsFile))
+		ovFile := filepath.Join(o.OverridesDir, PluginsFile)
+		ovPlugins, err := pluginsMap(ovDoc, ovFile)
 		if err != nil {
 			return nil, err
 		}
-		plugins = DeepMerge(plugins, ovPlugins)
-		havePlugins = true
+		bb, err := renderPlugins(DeepMerge(plugins, ovPlugins))
+		if err != nil {
+			return nil, err
+		}
+		out[PluginsFile] = bb
+		if verr := validateConfig("plugins", bb); verr != nil {
+			base, err := renderPlugins(plugins)
+			if err != nil {
+				return nil, err
+			}
+			if !havePlugins || validateConfig("plugins", base) == nil {
+				res.Warnings = append(res.Warnings, overrideRejected(ovFile, verr))
+				delete(out, PluginsFile)
+			}
+		}
 	}
-	if havePlugins {
-		filtered, err := FilterPluginsByOS(plugins, o.GOOS)
-		if err != nil {
-			return nil, err
-		}
-		bb, err := marshal(map[string]any{"plugins": filtered})
+	if _, done := out[PluginsFile]; havePlugins && !done {
+		bb, err := renderPlugins(plugins)
 		if err != nil {
 			return nil, err
 		}
@@ -419,8 +502,15 @@ func buildOutputs(o RenderOptions) (map[string][]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+			full := filepath.Join(root, SkinsDir, name)
 			if err := validYAML(bb); err != nil {
-				return nil, fmt.Errorf("스킨 파일을 해석할 수 없습니다(%s): %w", filepath.Join(root, SkinsDir, name), err)
+				return nil, fmt.Errorf("스킨 파일을 해석할 수 없습니다(%s): %w", full, err)
+			}
+			if root == o.OverridesDir {
+				if verr := validateConfig("skin", bb); verr != nil {
+					res.Warnings = append(res.Warnings, overrideRejected(full, verr))
+					continue
+				}
 			}
 			out[path.Join(SkinsDir, name)] = bb
 		}
@@ -591,7 +681,7 @@ func standardPlugins(stdDir string) (map[string]any, bool, error) {
 		found = true
 		for _, k := range sortedKeys(pm) {
 			if prevFile, dup := from[k]; dup {
-				return nil, false, fmt.Errorf("플러그인 이름 %q가 %s와 %s에 중복되어 있습니다", k, prevFile, rel)
+				return nil, false, fmt.Errorf("플러그인 이름이 두 파일에 중복되어 있습니다: %q (%s, %s)", k, prevFile, rel)
 			}
 			from[k] = rel
 			merged[k] = pm[k]
@@ -785,6 +875,14 @@ func cleanRel(rel string) (string, error) {
 	return rel, nil
 }
 
+// symlinkError reports a symlink found where dkctl requires a regular file
+// or directory.
+type symlinkError struct{ path string }
+
+func (e *symlinkError) Error() string {
+	return "심볼릭 링크는 허용되지 않습니다: " + e.path
+}
+
 // noSymlinkBelow checks that no component of root/rel (below root) is a
 // symlink. Missing components are fine. It reports whether the leaf exists.
 func noSymlinkBelow(root, rel string) (leaf os.FileInfo, err error) {
@@ -800,7 +898,7 @@ func noSymlinkBelow(root, rel string) (leaf os.FileInfo, err error) {
 			return nil, err
 		}
 		if st.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("심볼릭 링크는 허용되지 않습니다: %s", cur)
+			return nil, &symlinkError{path: cur}
 		}
 		if i == len(parts)-1 {
 			return st, nil
@@ -831,6 +929,10 @@ func checkManagedPath(k9sDir, rel string) error {
 // safeTarget validates a file dkctl is about to write inside k9sDir.
 func safeTarget(k9sDir, rel string) error {
 	if err := checkManagedPath(k9sDir, rel); err != nil {
+		var se *symlinkError
+		if errors.As(err, &se) {
+			return fmt.Errorf("심볼릭 링크에는 쓸 수 없습니다: %q. 이 링크를 지우고 'dkctl config apply'를 실행하세요", se.path)
+		}
 		return fmt.Errorf("k9s 설정 파일을 쓸 수 없습니다(%s): %w", rel, err)
 	}
 	return nil

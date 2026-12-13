@@ -13,6 +13,11 @@ import (
 	"sync"
 )
 
+// EnvLevel carries the --log-level value to dkctl child processes (the
+// kubeconfig exec plugin `dkctl eks token`, shims) and is read when the
+// flag is not given.
+const EnvLevel = "DKCTL_LOG_LEVEL"
+
 var (
 	mu     sync.Mutex
 	level  = new(slog.LevelVar)

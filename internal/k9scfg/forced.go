@@ -8,6 +8,7 @@ package k9scfg
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -61,7 +62,7 @@ func EnsureForcedConfig(dir string) error {
 	case err == nil:
 		parsed, perr := parseMap(bb)
 		if perr != nil {
-			return fmt.Errorf("k9s 설정 파일을 읽을 수 없습니다(%s): %w", path, perr)
+			return fmt.Errorf("k9s 설정 파일을 읽을 수 없습니다(%s): %w. 'dkctl config apply'로 다시 만들거나 파일을 지우세요", path, perr)
 		}
 		doc = parsed
 	case errors.Is(err, os.ErrNotExist):
@@ -76,7 +77,20 @@ func EnsureForcedConfig(dir string) error {
 		return err
 	}
 	if err := fsutil.EnsureDir(dir); err != nil {
-		return err
+		return dirWriteError(dir, err)
 	}
-	return fsutil.WriteFileAtomic(path, out, home.FilePerm)
+	if err := fsutil.WriteFileAtomic(path, out, home.FilePerm); err != nil {
+		return dirWriteError(dir, err)
+	}
+	return nil
+}
+
+// dirWriteError names the k9s directory instead of the (temporary) file
+// name in a write error, keeping only the underlying OS error.
+func dirWriteError(dir string, err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		err = pe.Err
+	}
+	return fmt.Errorf("k9s 설정 디렉터리 %s에 쓸 수 없습니다: %w", dir, err)
 }

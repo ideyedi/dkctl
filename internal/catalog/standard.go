@@ -39,7 +39,7 @@ type StandardK9s struct {
 func ParseStandard(data []byte) (*Standard, error) {
 	var s Standard
 	if err := yaml.UnmarshalStrict(data, &s); err != nil {
-		return nil, &ValidationError{File: "dkctl.yaml", Problems: []string{fmt.Sprintf("YAML 파싱 실패: %v", err)}}
+		return nil, parseError("dkctl.yaml", data, &s, err)
 	}
 	return &s, nil
 }
@@ -65,17 +65,17 @@ func (s *Standard) Validate(currentVersion string) (VersionCheck, error) {
 		return vc, ve
 	}
 	if s.APIVersion != APIVersion {
-		ve.add("apiVersion은 %q여야 합니다(현재 %q)", APIVersion, s.APIVersion)
+		ve.add("apiVersion 값이 올바르지 않습니다: %q (필요: %q)", s.APIVersion, APIVersion)
 	}
 	if s.Kind != KindStandard {
-		ve.add("kind는 %q여야 합니다(현재 %q)", KindStandard, s.Kind)
+		ve.add("kind 값이 올바르지 않습니다: %q (필요: %q)", s.Kind, KindStandard)
 	}
 	if s.SchemaVersion != SchemaVersion {
-		ve.add("schemaVersion %d는 지원하지 않습니다(지원: %d)", s.SchemaVersion, SchemaVersion)
+		ve.add("지원하지 않는 schemaVersion입니다: %d (지원: %d)", s.SchemaVersion, SchemaVersion)
 	}
 	for key, v := range map[string]string{"k9s.defaultSkin": s.K9s.DefaultSkin, "k9s.rwSkin": s.K9s.RWSkin} {
 		if v != "" && !skinNameRE.MatchString(v) {
-			ve.add("%s %q는 파일 이름 형식이어야 합니다", key, v)
+			ve.add("%s: 파일 이름 형식이 아닙니다: %q", key, v)
 		}
 	}
 	var err error
@@ -107,12 +107,12 @@ func ParseCore(v string) ([3]int, error) {
 	}
 	parts := strings.Split(s, ".")
 	if len(parts) != 3 {
-		return out, fmt.Errorf("버전 %q는 MAJOR.MINOR.PATCH 형식이 아닙니다", v)
+		return out, fmt.Errorf("MAJOR.MINOR.PATCH 형식이 아닌 버전입니다: %q", v)
 	}
 	for i, p := range parts {
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 0 || p == "" {
-			return out, fmt.Errorf("버전 %q는 MAJOR.MINOR.PATCH 형식이 아닙니다", v)
+			return out, fmt.Errorf("MAJOR.MINOR.PATCH 형식이 아닌 버전입니다: %q", v)
 		}
 		out[i] = n
 	}

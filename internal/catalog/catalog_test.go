@@ -253,3 +253,48 @@ func TestEndpointAllowed(t *testing.T) {
 		}
 	}
 }
+
+func TestNumericAccountIDHint(t *testing.T) {
+	cc, err := ParseCatalog([]byte("apiVersion: dkctl/v1\nkind: ClusterCatalog\nclusters:\n  - name: a\n    accountId: 011122223333\n  - name: b\n    accountId: \"12\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cc.ValidateWith(ValidateOptions{})
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("got %v", err)
+	}
+	var a, b string
+	for _, p := range ve.Problems {
+		switch {
+		case strings.HasPrefix(p, "clusters[0](a): accountId"):
+			a = p
+		case strings.HasPrefix(p, "clusters[1](b): accountId"):
+			b = p
+		}
+	}
+	if !strings.Contains(a, "따옴표로 감싸세요") || b == "" || strings.Contains(b, "따옴표") {
+		t.Errorf("a=%q b=%q", a, b)
+	}
+}
+
+// TestMessagesNoParticleAfterValue checks that no Korean particle follows
+// a variable value (its form depends on the value: "clusters[1]와").
+func TestMessagesNoParticleAfterValue(t *testing.T) {
+	cc := mustParse(t, validYAML(t))
+	cc.Clusters[1].Name = "alpha"
+	cc.Clusters[0].Endpoint = "https://evil.example.com"
+	p := problemsOf(t, cc.ValidateWith(ValidateOptions{}))
+	for _, want := range []string{
+		"clusters[1](alpha): name이 중복됩니다(같은 name: clusters[0])",
+		`clusters[0](alpha): endpoint가 허용 목록(*.eks.amazonaws.com, *.eks.amazonaws.com.cn, 포트 443)에 없습니다: 호스트 "evil.example.com", 포트 443(기본값)`,
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("problems lack %s: %s", want, p)
+		}
+	}
+	cc.Clusters[0].Endpoint = "https://x.eks.amazonaws.com:8443"
+	if p := problemsOf(t, cc.ValidateWith(ValidateOptions{})); !strings.Contains(p, `호스트 "x.eks.amazonaws.com", 포트 8443`) {
+		t.Errorf("port: %s", p)
+	}
+}

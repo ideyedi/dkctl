@@ -187,9 +187,9 @@ type ProfileNotFoundError struct {
 
 func (e *ProfileNotFoundError) Error() string {
 	if e.Source != "" {
-		return fmt.Sprintf("AWS 프로필 '%s'의 source_profile '%s'가 없습니다", e.Source, e.Profile)
+		return fmt.Sprintf("AWS 프로필 '%s'의 source_profile이 없습니다: %s", e.Source, e.Profile)
 	}
-	return fmt.Sprintf("AWS 프로필 '%s'가 없습니다", e.Profile)
+	return fmt.Sprintf("AWS 프로필이 없습니다: %s", e.Profile)
 }
 
 // ErrChain is wrapped by source_profile cycle / depth errors.

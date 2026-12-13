@@ -46,6 +46,11 @@ type ClusterCatalog struct {
 	APIVersion string    `json:"apiVersion"`
 	Kind       string    `json:"kind"`
 	Clusters   []Cluster `json:"clusters"`
+
+	// numericAccountID marks clusters (by index) whose accountId was
+	// written as a YAML number instead of a quoted string: leading zeros
+	// are lost, so validation adds a hint to quote it.
+	numericAccountID map[int]bool
 }
 
 // Cluster is one catalog entry.
@@ -155,6 +160,19 @@ func (e *ValidationError) add(format string, a ...any) {
 	e.Problems = append(e.Problems, fmt.Sprintf(format, a...))
 }
 
+// parseError is the error of file whose YAML yaml.UnmarshalStrict
+// rejected with err: one "YAML 파싱 실패" problem listing what checkShape
+// finds in data for the type of v (line and path of each value), or the
+// decoder message when it finds nothing. checkShape never decides
+// acceptance; it only explains a rejection.
+func parseError(file string, data []byte, v any, err error) *ValidationError {
+	text := YAMLErrorText(err)
+	if probs := checkShape(data, v); len(probs) > 0 {
+		text = strings.Join(probs, "; ")
+	}
+	return &ValidationError{File: file, Problems: []string{"YAML 파싱 실패: " + text}}
+}
+
 func (e *ValidationError) orNil() error {
 	if len(e.Problems) == 0 {
 		return nil
@@ -166,7 +184,22 @@ func (e *ValidationError) orNil() error {
 func ParseCatalog(data []byte) (*ClusterCatalog, error) {
 	var cc ClusterCatalog
 	if err := yaml.UnmarshalStrict(data, &cc); err != nil {
-		return nil, &ValidationError{File: "clusters.yaml", Problems: []string{fmt.Sprintf("YAML 파싱 실패: %v", err)}}
+		return nil, parseError("clusters.yaml", data, &cc, err)
+	}
+	var raw struct {
+		Clusters []struct {
+			AccountID any `json:"accountId"`
+		} `json:"clusters"`
+	}
+	if yaml.Unmarshal(data, &raw) == nil {
+		for i, c := range raw.Clusters {
+			if _, ok := c.AccountID.(float64); ok {
+				if cc.numericAccountID == nil {
+					cc.numericAccountID = map[int]bool{}
+				}
+				cc.numericAccountID[i] = true
+			}
+		}
 	}
 	return &cc, nil
 }
@@ -196,7 +229,7 @@ func ExtraEndpointHostsSet() bool { return len(ExtraEndpointHosts()) > 0 }
 // ExtraEndpointHostsWarning is printed by sync/apply/doctor when the extra
 // endpoint hosts variable is in effect.
 func ExtraEndpointHostsWarning() string {
-	return fmt.Sprintf("경고: %s가 설정되어 있어 다음 엔드포인트 호스트를 추가로 허용합니다: %s",
+	return fmt.Sprintf("경고: 환경 변수 %s 설정에 따라 다음 엔드포인트 호스트를 추가로 허용합니다: %s",
 		EnvExtraEndpointHosts, strings.Join(ExtraEndpointHosts(), ","))
 }
 
@@ -222,10 +255,10 @@ func (cc *ClusterCatalog) ValidateWith(opts ValidateOptions) error {
 		return ve
 	}
 	if cc.APIVersion != APIVersion {
-		ve.add("apiVersion은 %q여야 합니다(현재 %q)", APIVersion, cc.APIVersion)
+		ve.add("apiVersion 값이 올바르지 않습니다: %q (필요: %q)", cc.APIVersion, APIVersion)
 	}
 	if cc.Kind != KindClusterCatalog {
-		ve.add("kind는 %q여야 합니다(현재 %q)", KindClusterCatalog, cc.Kind)
+		ve.add("kind 값이 올바르지 않습니다: %q (필요: %q)", cc.Kind, KindClusterCatalog)
 	}
 	seen := map[string]int{}
 	for i, c := range cc.Clusters {
@@ -240,7 +273,7 @@ func (cc *ClusterCatalog) ValidateWith(opts ValidateOptions) error {
 			ve.add("%s: name은 -ro, -rw로 끝날 수 없습니다", id)
 		}
 		if j, dup := seen[c.Name]; dup && c.Name != "" {
-			ve.add("%s: name이 clusters[%d]와 중복됩니다", id, j)
+			ve.add("%s: name이 중복됩니다(같은 name: clusters[%d])", id, j)
 		} else {
 			seen[c.Name] = i
 		}
@@ -251,7 +284,11 @@ func (cc *ClusterCatalog) ValidateWith(opts ValidateOptions) error {
 			ve.add("%s: region %q 형식이 올바르지 않습니다", id, c.Region)
 		}
 		if !accountRE.MatchString(c.AccountID) {
-			ve.add("%s: accountId는 12자리 숫자 문자열이어야 합니다", id)
+			if cc.numericAccountID[i] {
+				ve.add("%s: accountId는 12자리 숫자 문자열이어야 합니다(숫자로 해석되었습니다. 따옴표로 감싸세요. 예: accountId: \"011122223333\")", id)
+			} else {
+				ve.add("%s: accountId는 12자리 숫자 문자열이어야 합니다", id)
+			}
 		}
 		if err := checkEndpoint(c.Endpoint, opts.ExtraHosts); err != nil {
 			ve.add("%s: %v", id, err)
@@ -322,7 +359,11 @@ func checkEndpoint(raw string, extra []string) error {
 		return fmt.Errorf("endpoint에 호스트가 없습니다")
 	}
 	if !EndpointAllowed(u.Hostname(), u.Port(), extra) {
-		return fmt.Errorf("endpoint 호스트 %q(포트 %q)는 허용 목록(*.eks.amazonaws.com, *.eks.amazonaws.com.cn, 443)에 없습니다", u.Hostname(), u.Port())
+		port := u.Port()
+		if port == "" {
+			port = "443(기본값)"
+		}
+		return fmt.Errorf("endpoint가 허용 목록(*.eks.amazonaws.com, *.eks.amazonaws.com.cn, 포트 443)에 없습니다: 호스트 %q, 포트 %s", u.Hostname(), port)
 	}
 	return nil
 }
@@ -344,7 +385,7 @@ func checkCA(b64 string) error {
 			break
 		}
 		if block.Type != "CERTIFICATE" {
-			return fmt.Errorf("PEM 블록 %q는 인증서가 아닙니다", block.Type)
+			return fmt.Errorf("PEM 블록이 인증서가 아닙니다: %q", block.Type)
 		}
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
 			return fmt.Errorf("인증서를 해석할 수 없습니다: %w", err)
