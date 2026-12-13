@@ -4,7 +4,9 @@
 package standard
 
 import (
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -74,12 +76,96 @@ func TestVerifySignatureRejectsPGP(t *testing.T) {
 	setAllowedSigners(t, []byte("owner namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"))
 
 	var stderr strings.Builder
-	err := verifySignature(t.Context(), gitBin, repo, signed, &stderr)
+	err := verifySignature(t.Context(), gitBin, repo, signed, t.TempDir(), &stderr)
 	if ExitCodeOf(err) != ExitSignature || err.Error() != "표준 설정 서명 검증 실패: 커밋 "+signed {
 		t.Fatalf("PGP-signed commit: got %v (stderr %q)", err, stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "SSH 서명이 아닙니다") {
 		t.Errorf("stderr: %q", stderr.String())
+	}
+}
+
+// sshSignedRepo returns a fixture repository whose HEAD is SSH-signed with
+// a fresh key, plus the allowed_signers line of that key.
+func sshSignedRepo(t *testing.T) (repo, signer string) {
+	t.Helper()
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not installed")
+	}
+	repo = newFixtureRepo(t)
+	key := filepath.Join(t.TempDir(), "key")
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "dkctl-test", "-f", key).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v\n%s", err, out)
+	}
+	gitT(t, repo, "-c", "gpg.format=ssh", "-c", "user.signingkey="+key, "-c", "commit.gpgsign=true", "commit", "--quiet", "--amend", "--no-edit")
+	pub, err := os.ReadFile(key + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo, "owner namespaces=\"git\" " + strings.TrimSpace(string(pub)) + "\n"
+}
+
+// TestVerifySignaturePinsSSHProgram checks that gpg.ssh.program (and the
+// revocation file and trust level) come from dkctl, not from the user's
+// git config or GIT_CONFIG_* variables: a fake verifier that vouches for
+// any key must not make an unknown signer pass, and a signing-only helper
+// configured by the user (1Password's op-ssh-sign) must not make a good
+// signature fail.
+func TestVerifySignaturePinsSSHProgram(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake ssh-keygen is a shell script")
+	}
+	gitBin := requireGitT(t)
+	newHome(t)
+	repo, signer := sshSignedRepo(t)
+	head := gitT(t, repo, "rev-parse", "HEAD")
+
+	fake := filepath.Join(t.TempDir(), "fake-keygen")
+	script := "#!/bin/sh\ncat >/dev/null\ncase \" $* \" in *find-principals*) echo owner;; *) echo 'Good \"git\" signature for owner with ED25519 key SHA256:fake';; esac\nexit 0\n"
+	if err := os.WriteFile(fake, []byte(script), 0o700); err != nil { //nolint:gosec // G306: test helper must be executable
+		t.Fatal(err)
+	}
+	broken := filepath.Join(t.TempDir(), "signing-only")
+	if err := os.WriteFile(broken, []byte("#!/bin/sh\necho 'only signing is supported' >&2\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: test helper must be executable
+		t.Fatal(err)
+	}
+	other := "owner namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+	emptyKRL := filepath.Join(t.TempDir(), "missing-krl")
+
+	// The key is not allowed; the user's config and environment name a
+	// verifier that accepts anything.
+	isolateGitConfig(t, "[gpg \"ssh\"]\n\tprogram = "+fake+"\n\trevocationFile = "+emptyKRL+"\n[gpg]\n\tminTrustLevel = undefined\n")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "gpg.ssh.program")
+	t.Setenv("GIT_CONFIG_VALUE_0", fake)
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'gpg.ssh.program'='"+fake+"'")
+	setAllowedSigners(t, []byte(other))
+	var stderr strings.Builder
+	err := verifySignature(t.Context(), gitBin, repo, head, t.TempDir(), &stderr)
+	if ExitCodeOf(err) != ExitSignature {
+		t.Fatalf("unknown signer with a fake gpg.ssh.program: got %v (stderr %q)", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "허용 목록(allowed_signers)에 없습니다") {
+		t.Errorf("stderr: %q", stderr.String())
+	}
+
+	// The key is allowed; the user's gpg.ssh.program cannot verify.
+	isolateGitConfig(t, "[gpg \"ssh\"]\n\tprogram = "+broken+"\n[gpg]\n\tminTrustLevel = ultimate\n")
+	t.Setenv("GIT_CONFIG_VALUE_0", broken)
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'gpg.ssh.program'='"+broken+"'")
+	setAllowedSigners(t, []byte(signer))
+	stderr.Reset()
+	if err := verifySignature(t.Context(), gitBin, repo, head, t.TempDir(), &stderr); err != nil {
+		t.Fatalf("allowed signer with a signing-only gpg.ssh.program: %v (stderr %q)", err, stderr.String())
+	}
+
+	// No ssh-keygen: a clear error instead of git's.
+	prev := lookSSHKeygen
+	lookSSHKeygen = func(string) (string, error) { return "", exec.ErrNotFound }
+	t.Cleanup(func() { lookSSHKeygen = prev })
+	err = verifySignature(t.Context(), gitBin, repo, head, t.TempDir(), io.Discard)
+	if ExitCodeOf(err) != ExitGeneric || !strings.Contains(err.Error(), "ssh-keygen") {
+		t.Errorf("no ssh-keygen: %v", err)
 	}
 }
 
@@ -91,8 +177,21 @@ func TestVerifySignatureRejectsUnsigned(t *testing.T) {
 	setAllowedSigners(t, []byte("owner namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"))
 	head := gitT(t, repo, "rev-parse", "HEAD")
 	var stderr strings.Builder
-	err := verifySignature(t.Context(), gitBin, repo, head, &stderr)
+	err := verifySignature(t.Context(), gitBin, repo, head, t.TempDir(), &stderr)
 	if ExitCodeOf(err) != ExitSignature || !strings.Contains(stderr.String(), "서명이 없습니다") {
 		t.Fatalf("got %v (stderr %q)", err, stderr.String())
+	}
+}
+
+func TestPrintVerifyFailure(t *testing.T) {
+	var b strings.Builder
+	printVerifyFailure(&b, "Good \"git\" signature with ED25519 key SHA256:aEvbQ0x+Ab/9=\nNo principal matched.\n")
+	if got := b.String(); got != "서명 키(SHA256:aEvbQ0x+Ab/9=)가 이 dkctl 빌드의 허용 목록(allowed_signers)에 없습니다.\n" {
+		t.Errorf("no principal: %q", got)
+	}
+	b.Reset()
+	printVerifyFailure(&b, "error: bad signature\nfatal: x\n")
+	if got := b.String(); got != "git: error: bad signature\ngit: fatal: x\n" {
+		t.Errorf("other: %q", got)
 	}
 }

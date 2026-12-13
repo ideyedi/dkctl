@@ -16,6 +16,7 @@ import (
 	"github.com/ideyedi/dkctl/internal/home"
 	"github.com/ideyedi/dkctl/internal/k9scfg"
 	"github.com/ideyedi/dkctl/internal/kubeconfig"
+	"github.com/ideyedi/dkctl/internal/logx"
 	"github.com/ideyedi/dkctl/internal/userconfig"
 )
 
@@ -77,6 +78,10 @@ type ApplyOptions struct {
 	manifest        map[string]string
 	skipState       bool
 	quietExtraHosts bool
+	// notices, when set, collects the kubeconfig notices (current-context
+	// changes) instead of printing them: sync prints them only once it
+	// succeeded.
+	notices *[]string
 }
 
 // ApplyResult describes a successful apply.
@@ -102,7 +107,7 @@ func Apply(p home.Paths, opts ApplyOptions) (*ApplyResult, error) {
 		stderr = io.Discard
 	}
 	if !opts.Locked {
-		l, err := Lock(p, DefaultLockWait)
+		l, err := LockNotify(p, DefaultLockWait, stderr)
 		if err != nil {
 			return nil, lockError(err, false)
 		}
@@ -168,6 +173,9 @@ func Apply(p home.Paths, opts ApplyOptions) (*ApplyResult, error) {
 	for _, w := range pw {
 		warn(w)
 	}
+	for _, w := range uc.UnknownProfileClusters(loaded.Catalog) {
+		warn("경고: " + w)
+	}
 	exe, err := kubeconfig.ExecutableFunc()
 	if err != nil {
 		return nil, fmt.Errorf("dkctl 실행 파일 경로를 알 수 없습니다: %w", err)
@@ -207,8 +215,14 @@ func Apply(p home.Paths, opts ApplyOptions) (*ApplyResult, error) {
 		warn(w)
 	}
 	for _, n := range gen.Notices {
+		if opts.notices != nil {
+			res.Warnings = append(res.Warnings, n)
+			*opts.notices = append(*opts.notices, n)
+			continue
+		}
 		warn(n)
 	}
+	logx.Debug("kubeconfig written", "path", p.Kubeconfig(), "clusters", len(loaded.Catalog.Clusters))
 
 	// 2. k9s
 	out, err := RenderK9s(K9sRenderInput{
@@ -226,13 +240,17 @@ func Apply(p home.Paths, opts ApplyOptions) (*ApplyResult, error) {
 		out = &K9sRenderOutput{}
 	}
 	res.K9s = out
+	logx.Debug("k9s config rendered", "dir", res.K9sDir, "written", out.Written, "removed", out.Removed)
 	for _, w := range out.Warnings {
 		warn(w)
 	}
 
-	// 3. appliedAt
+	// 3. appliedAt, and the rendering time of this k9s directory alone
+	// (K9sStaleNotices).
+	now := nowFunc().UTC()
+	markRendered(res.K9sDir, now)
 	if !opts.skipState && st != nil {
-		st.AppliedAt = nowFunc().UTC()
+		st.AppliedAt = now
 		if err := writeState(p, st); err != nil {
 			return nil, err
 		}

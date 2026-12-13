@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/term"
+
+	"github.com/ideyedi/dkctl/internal/logx"
 )
 
 // git timeouts (6.2.2 step 4).
@@ -86,8 +88,16 @@ func gitEnv(interactive bool) []string {
 
 // strippedGitVars are inherited variables that would make git operate on a
 // repository other than the one in gitCall.Dir (the list printed by `git
-// rev-parse --local-env-vars` plus discovery settings) or inject config
-// that overrides ours. Git hooks export some of them.
+// rev-parse --local-env-vars` plus discovery settings). Git hooks export
+// some of them.
+//
+// Config variables (GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM,
+// GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/KEY_n/VALUE_n) are kept on
+// purpose: users rely on them for proxies, CA files and credential
+// helpers. They cannot override what dkctl sets with -c (gitArgv): git
+// reads command-line -c after them, so the last value wins. Settings that
+// decide a security verdict are therefore always passed with -c (see
+// verifySignature).
 var strippedGitVars = map[string]bool{
 	"GIT_DIR":                          true,
 	"GIT_WORK_TREE":                    true,
@@ -108,7 +118,7 @@ var strippedGitVars = map[string]bool{
 }
 
 // gitBaseEnv filters environ (os.Environ form) for git: repository
-// selection and config injection variables are removed. Names are compared
+// selection variables are removed. Names are compared
 // case-insensitively (Windows environment names are).
 func gitBaseEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
@@ -133,6 +143,9 @@ func gitCmd(ctx context.Context, gitBin string, c gitCall) *exec.Cmd {
 	if interactive {
 		cmd.Stdin = os.Stdin
 	}
+	// Kill git (and, where possible, its helpers) when ctx is cancelled or
+	// times out; WaitDelay bounds waiting for helpers holding the pipes.
+	configureGitProcess(cmd)
 	cmd.WaitDelay = 5 * time.Second
 	return cmd
 }
@@ -142,19 +155,25 @@ type gitError struct {
 	Args     []string
 	Stderr   string // raw; redact before showing
 	TimedOut bool
+	// Canceled is true when the caller's context was cancelled (Ctrl-C,
+	// SIGTERM), not when the call timed out.
+	Canceled bool
 	Err      error
 }
 
 func (e *gitError) Error() string {
-	msg := RedactGitStderr(strings.TrimSpace(e.Stderr))
-	if e.TimedOut {
-		msg = "시간 초과 " + msg
-	}
 	sub := ""
 	if len(e.Args) > 0 {
 		sub = e.Args[0]
 	}
-	return fmt.Sprintf("git %s: %v: %s", sub, e.Err, msg)
+	out := fmt.Sprintf("git %s: %v", sub, e.Err)
+	if e.TimedOut {
+		out += ": 시간 초과"
+	}
+	if msg := RedactGitStderr(strings.TrimSpace(e.Stderr)); msg != "" {
+		out += ": " + msg
+	}
+	return out
 }
 
 func (e *gitError) Unwrap() error { return e.Err }
@@ -165,21 +184,35 @@ func runGit(ctx context.Context, gitBin string, c gitCall) (string, error) {
 	if timeout == 0 {
 		timeout = gitLocalTimeout
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := gitCmd(ctx, gitBin, c)
+	logx.Debug("git", "dir", c.Dir, "argv", redactArgv(cmd.Args[1:]))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", &gitError{
+		ge := &gitError{
 			Args:     c.Args,
 			Stderr:   stderr.String(),
-			TimedOut: errors.Is(ctx.Err(), context.DeadlineExceeded),
+			Canceled: errors.Is(parent.Err(), context.Canceled),
 			Err:      err,
 		}
+		ge.TimedOut = !ge.Canceled && errors.Is(ctx.Err(), context.DeadlineExceeded)
+		logx.Debug("git failed", "argv", redactArgv(cmd.Args[1:]), "err", err, "stderr", RedactGitStderr(strings.TrimSpace(ge.Stderr)))
+		return "", ge
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+// redactArgv returns argv with every URL redacted (for logs).
+func redactArgv(argv []string) []string {
+	out := make([]string, len(argv))
+	for i, a := range argv {
+		out[i] = RedactURL(a)
+	}
+	return out
 }
 
 // failureKind is the classified cause of a git failure.
@@ -190,11 +223,23 @@ const (
 	failNetwork
 	failAuth
 	failRef
+	failTLS    // server certificate could not be verified (exit 1)
+	failServer // HTTP 5xx from the repository server (exit 1)
 )
 
 // Heuristics over git stderr with LC_ALL=C (6.2.2 table). Order matters:
-// auth and ref patterns are checked before the broad network ones.
+// auth and ref patterns are checked before the certificate, server and
+// broad network ones ("unable to access" prefixes all HTTP failures).
 var (
+	certPatterns = []string{
+		"ssl certificate problem",
+		"server certificate verification failed",
+		"certificate verify failed",
+		"unable to get local issuer certificate",
+	}
+	serverPatterns = []string{
+		"the requested url returned error: 5",
+	}
 	authPatterns = []string{
 		"authentication failed",
 		"could not read username",
@@ -257,6 +302,16 @@ func classifyGit(stderr string, timedOut bool) failureKind {
 	for _, p := range refPatterns {
 		if strings.Contains(s, p) {
 			return failRef
+		}
+	}
+	for _, p := range certPatterns {
+		if strings.Contains(s, p) {
+			return failTLS
+		}
+	}
+	for _, p := range serverPatterns {
+		if strings.Contains(s, p) {
+			return failServer
 		}
 	}
 	for _, p := range networkPatterns {

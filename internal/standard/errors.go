@@ -94,3 +94,9 @@ func short(commit string) string {
 	}
 	return commit
 }
+
+// interruptedError is returned when the user interrupted the command
+// (Ctrl-C, SIGTERM) while git or a lock wait was running.
+func interruptedError(err error) error {
+	return newError(ExitGeneric, err, "표준 설정 동기화가 중단되었습니다.")
+}

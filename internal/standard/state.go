@@ -41,6 +41,9 @@ type State struct {
 	Files map[string]string `json:"files"`
 }
 
+// resyncHint ends the errors of a corrupt state.json: sync rewrites it.
+const resyncHint = "'dkctl config sync'로 다시 동기화하세요."
+
 // LoadState reads state.json. It returns ErrNotSynced when the file does
 // not exist and ErrStateTooNew when it was written by a newer dkctl.
 func LoadState(p home.Paths) (*State, error) {
@@ -53,13 +56,17 @@ func LoadState(p home.Paths) (*State, error) {
 	}
 	var st State
 	if err := json.Unmarshal(data, &st); err != nil {
-		return nil, fmt.Errorf("%s: 상태 파일을 읽을 수 없습니다: %w", p.StateFile(), err)
+		return nil, fmt.Errorf("%s: 상태 파일을 읽을 수 없습니다: %w. %s", p.StateFile(), err, resyncHint)
 	}
 	if st.FormatVersion > StateFormatVersion {
 		return nil, ErrStateTooNew
 	}
 	if st.FormatVersion < 1 {
-		return nil, fmt.Errorf("%s: 알 수 없는 formatVersion %d", p.StateFile(), st.FormatVersion)
+		return nil, fmt.Errorf("%s: 알 수 없는 formatVersion %d. %s", p.StateFile(), st.FormatVersion, resyncHint)
+	}
+	if st.Files == nil {
+		// Without the manifest every file of current/ would look changed.
+		return nil, fmt.Errorf("%s: 상태 파일이 손상되었습니다(files 없음). %s", p.StateFile(), resyncHint)
 	}
 	return &st, nil
 }
@@ -108,7 +115,7 @@ func loadDir(dir string, st *State) (*Loaded, error) {
 	}
 	std, err := catalog.ParseStandard(stdData)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", StandardFile, err)
+		return nil, err // a *catalog.ValidationError naming the file
 	}
 	ccData, err := os.ReadFile(filepath.Join(dir, CatalogFile))
 	if err != nil {
@@ -116,7 +123,7 @@ func loadDir(dir string, st *State) (*Loaded, error) {
 	}
 	cc, err := catalog.ParseCatalog(ccData)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", CatalogFile, err)
+		return nil, err // a *catalog.ValidationError naming the file
 	}
 	return &Loaded{Standard: std, Catalog: cc, State: st, Dir: dir}, nil
 }

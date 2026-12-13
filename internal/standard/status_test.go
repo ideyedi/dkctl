@@ -4,6 +4,8 @@
 package standard
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,18 +28,25 @@ func TestRemoteStateAnnotatedTag(t *testing.T) {
 		ref, commit string
 		want        RemoteState
 		remote      string
+		reason      string
 	}{
-		{"v1", first, RemoteLatest, first},
-		{"v1", next, RemoteBehind, first},
-		{"light", first, RemoteLatest, first},
-		{"stable", next, RemoteLatest, next},
-		{"stable", first, RemoteBehind, next},
-		{"nope", first, RemoteUnknown, ""},
+		{"v1", first, RemoteLatest, first, ""},
+		{"v1", next, RemoteBehind, first, ""},
+		{"light", first, RemoteLatest, first, ""},
+		{"stable", next, RemoteLatest, next, ""},
+		{"stable", first, RemoteBehind, next, ""},
+		{"nope", first, RemoteUnknown, "", "ref가 원격에 없음"},
 	}
 	for _, c := range cases {
-		got, remote := remoteState(t.Context(), url, c.ref, c.commit)
-		if got != c.want || remote != c.remote {
-			t.Errorf("%s @ %s: got %s %s, want %s %s", c.ref, c.commit[:7], got, remote, c.want, c.remote)
+		got, remote, reason := remoteState(t.Context(), url, c.ref, c.commit)
+		if got != c.want || remote != c.remote || reason != c.reason {
+			t.Errorf("%s @ %s: got %s %s %q, want %s %s %q", c.ref, c.commit[:7], got, remote, reason, c.want, c.remote, c.reason)
 		}
+	}
+	// An unreachable repository is not "ref missing".
+	got, _, reason := remoteState(t.Context(), fileURLForTest(filepath.Join(t.TempDir(), "none.git")), "stable", first)
+	// git's specific cause is kept, not only its generic last line.
+	if got != RemoteUnknown || !strings.Contains(reason, "does not appear to be a git repository") {
+		t.Errorf("unreachable: %s %q", got, reason)
 	}
 }

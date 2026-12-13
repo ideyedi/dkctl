@@ -11,9 +11,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/ideyedi/dkctl/internal/catalog"
+	"github.com/ideyedi/dkctl/internal/kubeconfig"
+	"github.com/ideyedi/dkctl/internal/userconfig"
 )
 
 // SecurityHeader starts the dangerous-change block (6.2.2 step 8).
@@ -34,23 +38,70 @@ type commandSpec struct {
 	Dangerous  string
 }
 
+// String renders c on one line for the [보안 확인 필요] block. List
+// elements are quoted Go-style (args: ["-c", "a b\nc"]) so argument
+// boundaries are visible and a newline or control character inside a value
+// cannot end the line or draw fake block entries; scalars are quoted when
+// they hold anything but plain text.
 func (c commandSpec) String() string {
-	parts := []string{"command: " + c.Command}
-	if len(c.Args) > 0 {
-		parts = append(parts, fmt.Sprintf("args: [%s]", strings.Join(c.Args, " ")))
-	}
-	if len(c.Pipes) > 0 {
-		parts = append(parts, fmt.Sprintf("pipes: [%s]", strings.Join(c.Pipes, " | ")))
-	}
-	if len(c.Inputs) > 0 {
-		parts = append(parts, fmt.Sprintf("inputs: [%s]", strings.Join(c.Inputs, " ")))
+	parts := []string{"command: " + shownScalar(c.Command)}
+	for _, f := range []struct {
+		name string
+		v    []string
+	}{{"args", c.Args}, {"pipes", c.Pipes}, {"inputs", c.Inputs}} {
+		if len(f.v) > 0 {
+			parts = append(parts, fmt.Sprintf("%s: [%s]", f.name, quotedList(f.v)))
+		}
 	}
 	for _, f := range []struct{ name, v string }{{"background", c.Background}, {"confirm", c.Confirm}, {"dangerous", c.Dangerous}} {
 		if f.v != "" {
-			parts = append(parts, f.name+": "+f.v)
+			parts = append(parts, f.name+": "+shownScalar(f.v))
 		}
 	}
 	return strings.Join(parts, ", ")
+}
+
+// quotedList quotes every element and joins them with ", ".
+func quotedList(items []string) string {
+	q := make([]string, len(items))
+	for i, s := range items {
+		q[i] = strconv.Quote(s)
+	}
+	return strings.Join(q, ", ")
+}
+
+// shownScalar returns s unchanged when it is a plain word (printable, no
+// spaces, quotes, commas or brackets) and quoted otherwise.
+func shownScalar(s string) string {
+	if s == "" || strings.ContainsFunc(s, func(r rune) bool {
+		return !unicode.IsPrint(r) || unicode.IsSpace(r) || strings.ContainsRune(`"',[]()`, r)
+	}) {
+		return strconv.Quote(s)
+	}
+	return s
+}
+
+// oneLine escapes control and format characters (newlines, carriage
+// returns, bidi overrides …) so one block entry stays one line whatever a
+// plugin name or value holds.
+func oneLine(s string) string {
+	if !strings.ContainsFunc(s, unsafeRune) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unsafeRune(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func unsafeRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
 }
 
 // stringList renders a YAML sequence as strings (nil when v is not one).
@@ -177,10 +228,76 @@ func dangerousChanges(old, cur *tree) []string {
 			}
 		}
 	}
+	// A removed cluster deletes the user's contexts for it.
+	if old.Catalog != nil {
+		for _, c := range old.Catalog.Clusters {
+			if cur.Catalog == nil || cur.Catalog.Find(c.Name) == nil {
+				contexts := []string{kubeconfig.ContextName(c.Name, catalog.RO)}
+				if c.HasRW() {
+					contexts = append(contexts, kubeconfig.ContextName(c.Name, catalog.RW))
+				}
+				out = append(out, fmt.Sprintf("클러스터 삭제: %s (지워지는 dkctl 컨텍스트: %s)", c.Name, strings.Join(contexts, ", ")))
+			}
+		}
+	}
 	op, oh := collectCommands(old.Dir, old.Files)
 	np, nh := collectCommands(cur.Dir, cur.Files)
 	out = append(out, commandChanges("플러그인", op, np)...)
 	out = append(out, commandChanges("핫키", oh, nh)...)
+	out = append(out, shellPodChanges(shellPod(old.Dir, old.Files), shellPod(cur.Dir, cur.Files))...)
+	return out
+}
+
+// shellPodFields are the k9s.shellPod keys of k9s/config.yaml that decide
+// what the node shell runs on the cluster (image, command and where).
+var shellPodFields = []string{"image", "command", "args", "namespace", "hostPathVolume"}
+
+// shellPod returns the rendered shellPodFields of k9s/config.yaml under dir
+// (absent fields are "").
+func shellPod(dir string, files map[string]string) map[string]string {
+	out := map[string]string{}
+	rel := K9sDirName + "/config.yaml"
+	if _, ok := files[rel]; !ok {
+		return out
+	}
+	data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+	if err != nil {
+		return out
+	}
+	doc, err := readYAMLMap(data)
+	if err != nil || doc == nil {
+		return out
+	}
+	k9s, _ := doc["k9s"].(map[string]any)
+	sp, _ := k9s["shellPod"].(map[string]any)
+	for _, f := range shellPodFields {
+		if v, ok := sp[f]; ok && v != nil {
+			b, err := json.Marshal(v)
+			if err != nil {
+				out[f] = fmt.Sprint(v)
+				continue
+			}
+			out[f] = string(b)
+		}
+	}
+	return out
+}
+
+func shellPodChanges(old, cur map[string]string) []string {
+	var out []string
+	for _, f := range shellPodFields {
+		o, n := old[f], cur[f]
+		if o == n {
+			continue
+		}
+		if o == "" {
+			o = "(없음)"
+		}
+		if n == "" {
+			n = "(없음)"
+		}
+		out = append(out, fmt.Sprintf("k9s shellPod 변경: %s %s → %s", f, o, n))
+	}
 	return out
 }
 
@@ -212,7 +329,7 @@ func printSecurityBlock(w io.Writer, items []string) {
 	}
 	fmt.Fprintln(w, SecurityHeader)
 	for _, it := range items {
-		fmt.Fprintf(w, "  - %s\n", it)
+		fmt.Fprintf(w, "  - %s\n", oneLine(it))
 	}
 }
 
@@ -221,6 +338,13 @@ type changeSummary struct {
 	OldCommit, NewCommit                            string
 	ClustersAdded, ClustersRemoved, ClustersChanged []string
 	K9s                                             manifestDiff
+	// Other are changed files outside k9s/ (clusters.yaml only when no
+	// cluster entry changed, e.g. a comment).
+	Other manifestDiff
+	// OldRepo/NewRepo and OldRef/NewRef are the (redacted) sources; Pin
+	// describes the config.yaml change ("" = none).
+	OldRepo, NewRepo, OldRef, NewRef string
+	Pin                              string
 }
 
 func summarize(old, cur *tree) changeSummary {
@@ -258,7 +382,57 @@ func summarize(old, cur *tree) changeSummary {
 	}
 	sort.Strings(s.ClustersRemoved)
 	s.K9s = compareManifests(filterPrefix(oldFiles, K9sDirName+"/"), filterPrefix(cur.Files, K9sDirName+"/"))
+	other := func(m map[string]string) map[string]string {
+		out := map[string]string{}
+		for k, v := range m {
+			if strings.HasPrefix(k, K9sDirName+"/") {
+				continue
+			}
+			out[k] = v
+		}
+		return out
+	}
+	s.Other = compareManifests(other(oldFiles), other(cur.Files))
+	if len(s.ClustersAdded)+len(s.ClustersRemoved)+len(s.ClustersChanged) > 0 {
+		s.Other = s.Other.without(CatalogFile)
+	}
 	return s
+}
+
+// setSource records the source change of a sync: the previous repo/ref
+// (state.json) against the new ones, and what happens to the config.yaml
+// pin.
+func (s *changeSummary) setSource(prev *State, uc *userconfig.UserConfig, opts SyncOptions, repo, ref string) {
+	if prev != nil {
+		s.OldRepo, s.OldRef = RedactURL(prev.Repo), prev.Ref
+	}
+	s.NewRepo, s.NewRef = RedactURL(repo), ref
+	var pinned userconfig.StandardRef
+	if uc != nil {
+		pinned = uc.Standard
+	}
+	switch {
+	case opts.Unpin && (pinned.Repo != "" || pinned.Ref != ""):
+		s.Pin = "고정 해제"
+	case !opts.Unpin && (opts.Repo != "" || opts.Ref != "") && (pinned.Repo != repo || pinned.Ref != ref):
+		s.Pin = fmt.Sprintf("고정 repo=%s ref=%s", RedactURL(repo), ref)
+	}
+}
+
+// clusterLine is the one-line cluster change of a successful sync ("" when
+// no cluster was added or removed).
+func (s changeSummary) clusterLine() string {
+	var parts []string
+	if len(s.ClustersAdded) > 0 {
+		parts = append(parts, "추가: "+strings.Join(s.ClustersAdded, ", "))
+	}
+	if len(s.ClustersRemoved) > 0 {
+		parts = append(parts, "삭제: "+strings.Join(s.ClustersRemoved, ", "))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "클러스터 " + strings.Join(parts, "; ")
 }
 
 func (s changeSummary) print(w io.Writer) {
@@ -267,6 +441,15 @@ func (s changeSummary) print(w io.Writer) {
 		oldC = short(s.OldCommit)
 	}
 	fmt.Fprintf(w, "변경 요약(dry-run): %s → %s\n", oldC, short(s.NewCommit))
+	if s.OldRepo != "" && s.OldRepo != s.NewRepo {
+		fmt.Fprintf(w, "  repo: %s → %s\n", s.OldRepo, s.NewRepo)
+	}
+	if s.OldRepo != "" && s.OldRef != s.NewRef {
+		fmt.Fprintf(w, "  ref: %s → %s\n", shownRef(s.OldRef), shownRef(s.NewRef))
+	}
+	if s.Pin != "" {
+		fmt.Fprintf(w, "  config.yaml: %s\n", s.Pin)
+	}
 	n := 0
 	line := func(label string, items []string) {
 		if len(items) == 0 {
@@ -282,7 +465,10 @@ func (s changeSummary) print(w io.Writer) {
 	line("k9s 파일 삭제", s.K9s.Removed)
 	line("k9s 파일 변경", s.K9s.Changed)
 	if n == 0 {
-		fmt.Fprintln(w, "  변경 없음")
+		fmt.Fprintln(w, "  클러스터·k9s 설정 변경 없음")
+	}
+	if other := s.Other.all(); len(other) > 0 {
+		fmt.Fprintf(w, "  기타 파일 변경: %s\n", strings.Join(other, ", "))
 	}
 }
 

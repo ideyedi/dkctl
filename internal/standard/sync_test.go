@@ -6,6 +6,7 @@ package standard
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,4 +97,59 @@ func TestFirstSyncApplyFailureRestores(t *testing.T) {
 			t.Errorf("pre-existing k9s directory touched: %v", err)
 		}
 	})
+}
+
+// TestFindSSHKeygen checks which ssh-keygen verifies signatures, with fake
+// Git for Windows layouts: on Windows the copy next to the git that dkctl
+// runs (<Git>/usr/bin, what git itself ran before gpg.ssh.program was
+// pinned) wins over PATH, which may hold the older Windows OpenSSH client;
+// elsewhere PATH wins and the copy next to git is the fallback.
+func TestFindSSHKeygen(t *testing.T) {
+	root := t.TempDir()
+	gitRoot := filepath.Join(root, "Git")
+	pathKeygen := filepath.Join(root, "System32", "OpenSSH", "ssh-keygen.exe")
+	for _, f := range []string{
+		filepath.Join(gitRoot, "usr", "bin", "ssh-keygen.exe"),
+		filepath.Join(gitRoot, "usr", "bin", "ssh-keygen"),
+		pathKeygen,
+	} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	onPath := func(string) (string, error) { return pathKeygen, nil }
+	notOnPath := func(string) (string, error) { return "", exec.ErrNotFound }
+	bundledExe := filepath.Join(gitRoot, "usr", "bin", "ssh-keygen.exe")
+	bundled := filepath.Join(gitRoot, "usr", "bin", "ssh-keygen")
+	for _, c := range []struct {
+		name, goos, gitBin string
+		look               func(string) (string, error)
+		want               string
+	}{
+		{"windows cmd/git.exe beats PATH", "windows", filepath.Join(gitRoot, "cmd", "git.exe"), onPath, bundledExe},
+		{"windows bin/git.exe beats PATH", "windows", filepath.Join(gitRoot, "bin", "git.exe"), onPath, bundledExe},
+		{"windows mingw64/bin/git.exe beats PATH", "windows", filepath.Join(gitRoot, "mingw64", "bin", "git.exe"), onPath, bundledExe},
+		{"windows git without a bundled copy uses PATH", "windows", filepath.Join(root, "other", "cmd", "git.exe"), onPath, pathKeygen},
+		{"windows without git uses PATH", "windows", "", onPath, pathKeygen},
+		{"linux PATH first", "linux", filepath.Join(gitRoot, "cmd", "git"), onPath, pathKeygen},
+		{"linux falls back to the copy next to git", "linux", filepath.Join(gitRoot, "cmd", "git"), notOnPath, bundled},
+		{"windows bundled without PATH", "windows", filepath.Join(gitRoot, "cmd", "git.exe"), notOnPath, bundledExe},
+	} {
+		got, err := findSSHKeygen(c.goos, c.gitBin, c.look, isRegularFile)
+		if err != nil || got != c.want {
+			t.Errorf("%s: got %q, %v; want %q", c.name, got, err, c.want)
+		}
+	}
+	// Nothing found: PATH's error. A directory named like the program
+	// does not count.
+	dirGit := filepath.Join(root, "DirGit")
+	if err := os.MkdirAll(filepath.Join(dirGit, "usr", "bin", "ssh-keygen.exe"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findSSHKeygen("windows", filepath.Join(dirGit, "cmd", "git.exe"), notOnPath, isRegularFile); !errors.Is(err, exec.ErrNotFound) {
+		t.Errorf("missing: %v", err)
+	}
 }

@@ -170,3 +170,24 @@ func TestApplyKeepsCurrentContextWithBrokenUserKubeconfig(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyWarnsUnknownProfileAndMarksAltDir(t *testing.T) {
+	p := newHome(t)
+	fakeExecutable(t)
+	t.Setenv("DKCTL_EXTRA_ENDPOINT_HOSTS", "")
+	installFixture(t, p, "c1")
+	writeFile(t, p.UserConfig(), "profiles:\n  alpah:\n    ro: mine\n")
+	alt := filepath.Join(t.TempDir(), "alt")
+	var stderr strings.Builder
+	res, err := Apply(p, ApplyOptions{K9sDir: alt, Stderr: &stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stderr.String(), `경고: config.yaml profiles에 있는 클러스터가 카탈로그에 없습니다: "alpah" (사용 가능: alpha, beta)`) {
+		t.Errorf("stderr: %s", stderr.String())
+	}
+	st, _ := LoadState(p)
+	if n := K9sStaleNotices(p, res.K9sDir, st); n != nil {
+		t.Errorf("freshly applied alternate dir reported stale: %v", n)
+	}
+}

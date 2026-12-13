@@ -132,6 +132,24 @@ func TestValidateWarnsShellPluginWithoutOS(t *testing.T) {
 	}
 }
 
+// A plugin without command gets the schema error only, not the
+// x-dkctl-os warning about a non-kubectl command.
+func TestValidateNoOSWarningWithoutCommand(t *testing.T) {
+	v, err := stageFixture(t, "0.5.0", func(dir string) {
+		writeFile(t, filepath.Join(dir, "k9s", "plugins", "zz.yaml"),
+			"plugins:\n  p1:\n    shortCut: Shift-Z\n    scopes: [pods]\n")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := strings.Join(v.Warnings, "\n"); strings.Contains(w, "x-dkctl-os") {
+		t.Errorf("warnings: %v", v.Warnings)
+	}
+	if p := strings.Join(v.Problems, "\n"); !strings.Contains(p, "plugins.p1.command: 필수 항목이 없습니다") {
+		t.Errorf("problems: %v", v.Problems)
+	}
+}
+
 func TestManifestPathSafety(t *testing.T) {
 	dir := t.TempDir()
 	copyTree(t, fixtureDir(t), dir)

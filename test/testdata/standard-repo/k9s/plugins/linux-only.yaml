@@ -1,6 +1,6 @@
 plugins:
   node-shell:
-    shortCut: Shift-S
+    shortCut: Shift-B
     description: Show node labels (bash)
     scopes:
       - nodes

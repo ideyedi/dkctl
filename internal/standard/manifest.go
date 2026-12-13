@@ -128,6 +128,20 @@ func (d manifestDiff) all() []string {
 	return out
 }
 
+// without returns d without path.
+func (d manifestDiff) without(path string) manifestDiff {
+	drop := func(in []string) []string {
+		var out []string
+		for _, p := range in {
+			if p != path {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	return manifestDiff{Added: drop(d.Added), Removed: drop(d.Removed), Changed: drop(d.Changed)}
+}
+
 // diffManifests compares want (old) with got (new).
 func diffManifests(want, got map[string]string) []string {
 	return compareManifests(want, got).all()

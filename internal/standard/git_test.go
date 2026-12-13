@@ -103,6 +103,11 @@ func TestClassifyGit(t *testing.T) {
 		{"fatal: reference is not a tree: 0123", false, failRef},
 		{"fatal: unable to read tree (1111111111111111111111111111111111111111)", false, failRef},
 		{"error: pathspec '0123' did not match any file(s) known to git", false, failRef},
+		{"fatal: unable to access 'https://h/r.git/': SSL certificate problem: self signed certificate", false, failTLS},
+		{"fatal: unable to access 'https://h/r.git/': server certificate verification failed. CAfile: none CRLfile: none", false, failTLS},
+		{"fatal: unable to access 'https://h/r.git/': SSL certificate problem: unable to get local issuer certificate", false, failTLS},
+		{"fatal: unable to access 'https://h/r.git/': The requested URL returned error: 500", false, failServer},
+		{"fatal: unable to access 'https://h/r.git/': The requested URL returned error: 503", false, failServer},
 		{"fatal: '/nope' does not appear to be a git repository", false, failOther},
 		{"something unexpected", false, failOther},
 	}
@@ -115,24 +120,53 @@ func TestClassifyGit(t *testing.T) {
 
 func TestGitFailureMessages(t *testing.T) {
 	repo := "https://user:secret@host.example/r.git?x=1"
+	pinned := Source{RepoFrom: OriginConfig, RefFrom: OriginConfig}
 	cases := []struct {
-		stderr string
-		code   int
-		msg    string
+		stderr  string
+		src     Source
+		code    int
+		msg     string
+		printed bool // git's stderr is printed before the error
 	}{
-		{"fatal: unable to access 'https://user:secret@host.example/r.git/': Could not resolve host: host.example", ExitNetwork, "표준 설정 저장소에 연결할 수 없습니다(https://***@host.example/r.git). 네트워크/VPN을 확인하세요."},
-		{"fatal: Authentication failed", ExitAuth, "표준 설정 저장소 인증에 실패했습니다. git 자격증명을 확인하세요."},
-		{"fatal: Remote branch v9 not found in upstream origin", ExitRefMissing, "ref 'v9'를 찾을 수 없습니다."},
+		{"fatal: unable to access 'https://user:secret@host.example/r.git/': Could not resolve host: host.example", Source{}, ExitNetwork, "표준 설정 저장소에 연결할 수 없습니다(https://***@host.example/r.git). 네트워크/VPN을 확인하세요.", true},
+		{"fatal: Authentication failed", Source{}, ExitAuth, "표준 설정 저장소 인증에 실패했습니다. git 자격증명을 확인하세요.", true},
+		{"fatal: Remote branch v9 not found in upstream origin", Source{}, ExitRefMissing, "ref 'v9'를 찾을 수 없습니다.", true},
+		{"fatal: Remote branch v9 not found in upstream origin", pinned, ExitRefMissing, "ref 'v9'를 찾을 수 없습니다. config.yaml에 고정된 ref입니다. --ref로 다른 ref를 지정하거나 'dkctl config sync --unpin'으로 고정을 해제하세요.", true},
+		{"fatal: unable to access 'https://host.example/r.git/': Could not resolve host: host.example", pinned, ExitNetwork, "표준 설정 저장소에 연결할 수 없습니다(https://***@host.example/r.git). 네트워크/VPN을 확인하세요. config.yaml에 고정된 repo입니다. --repo로 다른 저장소를 지정하거나 'dkctl config sync --unpin'으로 고정을 해제하세요.", true},
+		{"fatal: unable to access 'https://host.example/r.git/': SSL certificate problem: self signed certificate", Source{}, ExitGeneric, "표준 설정 저장소(https://***@host.example/r.git)의 서버 인증서를 확인할 수 없습니다. 사내 프록시나 자체 CA를 쓴다면 git의 http.sslCAInfo를 설정하세요.", true},
+		{"fatal: unable to access 'https://host.example/r.git/': The requested URL returned error: 502", Source{}, ExitGeneric, "표준 설정 저장소 서버 오류입니다(https://***@host.example/r.git). 잠시 후 다시 실행하세요.", true},
+		// Unclassified: the distinct fatal lines are embedded (the cause
+		// first, not only git's generic trailer), nothing printed.
+		{"Cloning into '/x/.staging-1'...\nfatal: '/nope' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", Source{}, ExitGeneric, "표준 설정 저장소를 받지 못했습니다(https://***@host.example/r.git): fatal: '/nope' does not appear to be a git repository; fatal: Could not read from remote repository.", false},
+		// Repeated lines once, at most three.
+		{"error: a\nerror: a\nfatal: b\nerror: c\nfatal: d", Source{}, ExitGeneric, "표준 설정 저장소를 받지 못했습니다(https://***@host.example/r.git): error: a; fatal: b; error: c", false},
+		// No stderr (broken git binary): the exit status is the reason.
+		{"", Source{}, ExitGeneric, "표준 설정 저장소를 받지 못했습니다(https://***@host.example/r.git): exit status 128", false},
 	}
 	for _, c := range cases {
 		var buf strings.Builder
-		err := gitFailure(&gitError{Args: []string{"clone"}, Stderr: c.stderr, Err: errors.New("exit status 128")}, repo, "v9", &buf)
+		err := gitFailure(&gitError{Args: []string{"clone"}, Stderr: c.stderr, Err: errors.New("exit status 128")}, fetchTarget{Repo: repo, Ref: "v9", Src: c.src}, &buf)
 		if ExitCodeOf(err) != c.code || err.Error() != c.msg {
 			t.Errorf("got %d %q, want %d %q", ExitCodeOf(err), err.Error(), c.code, c.msg)
+		}
+		if got := buf.Len() > 0; got != c.printed {
+			t.Errorf("%q: printed %v (%q), want %v", c.stderr, got, buf.String(), c.printed)
 		}
 		if strings.Contains(buf.String(), "secret") || strings.Contains(err.Error(), "secret") {
 			t.Errorf("secret leaked: %q / %q", buf.String(), err.Error())
 		}
+	}
+	var buf strings.Builder
+	err := gitFailure(&gitError{Args: []string{"clone"}, Canceled: true, Err: errors.New("signal: killed")}, fetchTarget{Repo: repo}, &buf)
+	if ExitCodeOf(err) != ExitGeneric || err.Error() != "표준 설정 동기화가 중단되었습니다." || buf.Len() != 0 {
+		t.Errorf("canceled: %v %q", err, buf.String())
+	}
+}
+
+func TestGitErrorWithoutStderr(t *testing.T) {
+	e := &gitError{Args: []string{"version"}, Err: errors.New("exit status 127")}
+	if got := e.Error(); got != "git version: exit status 127" {
+		t.Errorf("got %q", got)
 	}
 }
 
@@ -171,6 +205,10 @@ func TestCheckRef(t *testing.T) {
 			t.Errorf("%s: %v", short, err)
 		}
 	}
+	upper := "17055BE7D043" + strings.Repeat("a", 28)
+	if _, err := CheckRef(upper); ExitCodeOf(err) != ExitGeneric || err.Error() != "커밋 SHA는 소문자로 지정하세요: "+strings.ToLower(upper) {
+		t.Errorf("upper-case SHA: %v", err)
+	}
 	if _, err := CheckRef("--upload-pack=x"); ExitCodeOf(err) != ExitGeneric {
 		t.Errorf("leading dash: %v", err)
 	}
@@ -181,6 +219,22 @@ func TestCheckRef(t *testing.T) {
 	}
 	if err := CheckRepo("-oProxyCommand=x"); ExitCodeOf(err) != ExitGeneric {
 		t.Errorf("repo leading dash: %v", err)
+	}
+	for _, bad := range []string{"http://host.example/r.git", "git://host.example/r.git", "ext::sh -c x", "foo://x"} {
+		err := CheckRepo(bad)
+		if bad == "ext::sh -c x" {
+			// scp-like to git ("ext" host); git itself refuses the ext
+			// transport (protocol.ext.allow=never).
+			continue
+		}
+		if ExitCodeOf(err) != ExitGeneric || err == nil || !strings.Contains(err.Error(), "지원하는 형식: https://, ssh://, file://") {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+	for _, good := range []string{"https://h/r.git", "ssh://git@h/r.git", "file:///tmp/r", "git@h:r.git", "/tmp/r", "./r", "HTTPS://h/r.git"} {
+		if err := CheckRepo(good); err != nil {
+			t.Errorf("%s: %v", good, err)
+		}
 	}
 	if err := CheckRepo(""); ExitCodeOf(err) != ExitNoRepo || err.Error() != "표준 설정 저장소가 지정되지 않았습니다. --repo를 지정하세요." {
 		t.Errorf("empty repo: %v", err)
@@ -205,5 +259,58 @@ func TestResolveSource(t *testing.T) {
 	}
 	if _, _, err = ResolveSource(uc, "x", "", true); ExitCodeOf(err) != ExitGeneric {
 		t.Errorf("unpin+repo: %v", err)
+	}
+	s, _ := ResolveSourceInfo(uc, "file:///flag", "", false)
+	if s.RepoFrom != OriginFlag || s.RefFrom != OriginConfig || s.Ref != "v1" {
+		t.Errorf("origins: %+v", s)
+	}
+	if s, _ = ResolveSourceInfo(userconfig.New(), "", "", false); s.RepoFrom != OriginDefault || s.RefFrom != OriginDefault {
+		t.Errorf("default origins: %+v", s)
+	}
+	if s, _ = ResolveSourceInfo(uc, "", "", true); s.RepoFrom != OriginDefault || s.RefFrom != OriginDefault {
+		t.Errorf("unpin origins: %+v", s)
+	}
+}
+
+func TestResolveRepo(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	bundle := filepath.Join(h, "bundle")
+	writeFile(t, filepath.Join(bundle, ".git", "HEAD"), "ref: refs/heads/stable\n")
+	for _, in := range []string{"~/bundle", bundle} {
+		got, local, err := resolveRepo(in)
+		if err != nil || !local || got != bundle {
+			t.Errorf("%s: %q %v %v", in, got, local, err)
+		}
+	}
+	// A bare repository and a git bundle file are accepted too.
+	bare := filepath.Join(h, "bare.git")
+	writeFile(t, filepath.Join(bare, "HEAD"), "ref: refs/heads/stable\n")
+	writeFile(t, filepath.Join(bare, "objects", "info", "x"), "")
+	writeFile(t, filepath.Join(bare, "refs", "heads", "x"), "")
+	bundleFile := filepath.Join(h, "std.bundle")
+	writeFile(t, bundleFile, "# v2 git bundle\n")
+	for _, in := range []string{bare, bundleFile} {
+		if got, local, err := resolveRepo(in); err != nil || !local || got != in {
+			t.Errorf("%s: %q %v %v", in, got, local, err)
+		}
+	}
+	// A directory without git data (a "Download ZIP" copy) is not a
+	// repository, whatever git would say ("does not exist").
+	plain := filepath.Join(h, "plain")
+	writeFile(t, filepath.Join(plain, "clusters.yaml"), "x")
+	_, local, err := resolveRepo(plain)
+	if !local || ExitCodeOf(err) != ExitGeneric || err.Error() != "git 저장소가 아닙니다: "+plain+". 저장소를 git clone으로 복사한 사본을 지정하세요(zip으로 받은 파일에는 커밋과 서명 정보가 없어 쓸 수 없습니다)." {
+		t.Errorf("plain dir: %v %v", local, err)
+	}
+	_, local, err = resolveRepo("~/missing")
+	if !local || ExitCodeOf(err) != ExitGeneric || err.Error() != "로컬 저장소 경로를 찾을 수 없습니다: "+filepath.Join(h, "missing") {
+		t.Errorf("missing: %v %v", local, err)
+	}
+	for _, remote := range []string{"https://h/r.git", "git@h:r.git", "h:r"} {
+		if got, local, err := resolveRepo(remote); err != nil || local || got != remote {
+			t.Errorf("%s: %q %v %v", remote, got, local, err)
+		}
 	}
 }

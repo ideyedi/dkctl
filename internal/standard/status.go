@@ -40,8 +40,11 @@ type Status struct {
 	SyncedAt  time.Time
 	AppliedAt time.Time
 	// AgeDays is the number of whole days since SyncedAt.
-	AgeDays      int
-	Clusters     int
+	AgeDays  int
+	Clusters int
+	// CurrentErr is set when the installed standard (current/) cannot be
+	// read; Clusters is then unknown (0).
+	CurrentErr   error
 	ManagedFiles int
 	// OverridesUsed is true when overrides/k9s holds at least one file.
 	OverridesUsed bool
@@ -52,6 +55,9 @@ type Status struct {
 	Remote     RemoteState
 	// RemoteCommit is the remote commit of Ref (when checked).
 	RemoteCommit string
+	// RemoteReason says why the remote could not be checked
+	// (RemoteUnknown).
+	RemoteReason string
 }
 
 // StatusInfo collects the status. With checkRemote it runs
@@ -87,48 +93,87 @@ func StatusInfo(ctx context.Context, p home.Paths, checkRemote bool) (*Status, e
 	if !st.SyncedAt.IsZero() {
 		s.AgeDays = int(nowFunc().Sub(st.SyncedAt).Hours() / 24)
 	}
-	if l, err := loadDir(p.StandardCurrent(), st); err == nil {
+	l, err := loadDir(p.StandardCurrent(), st)
+	switch {
+	case errors.Is(err, ErrNotSynced):
+		s.CurrentErr = fmt.Errorf("%s 디렉터리가 없습니다", p.StandardCurrent())
+	case err != nil:
+		s.CurrentErr = err
+	default:
 		s.Clusters = len(l.Catalog.Clusters)
 	}
 
 	if checkRemote {
 		repo, ref, _ := ResolveSource(uc, "", "", false)
-		s.Remote, s.RemoteCommit = remoteState(ctx, repo, ref, st.Commit)
+		s.Remote, s.RemoteCommit, s.RemoteReason = remoteState(ctx, repo, ref, st.Commit)
 	}
 	return s, nil
 }
 
-func remoteState(ctx context.Context, repo, ref, commit string) (RemoteState, string) {
+// remoteState compares commit with the remote commit of ref. For
+// RemoteUnknown the third value is the reason.
+func remoteState(ctx context.Context, repo, ref, commit string) (RemoteState, string, string) {
 	if kind, err := CheckRef(ref); err != nil {
-		return RemoteUnknown, ""
+		return RemoteUnknown, "", err.Error()
 	} else if kind == RefSHA {
 		// A pinned commit cannot move.
 		if strings.EqualFold(ref, commit) {
-			return RemoteLatest, ref
+			return RemoteLatest, ref, ""
 		}
-		return RemoteBehind, ref
+		return RemoteBehind, ref, ""
 	}
-	if CheckRepo(repo) != nil {
-		return RemoteUnknown, ""
+	if err := CheckRepo(repo); err != nil {
+		return RemoteUnknown, "", err.Error()
+	}
+	fetchRepo, _, err := resolveRepo(repo)
+	if err != nil {
+		return RemoteUnknown, "", err.Error()
 	}
 	gitBin, err := lookGit()
 	if err != nil {
-		return RemoteUnknown, ""
+		return RemoteUnknown, "", "git을 찾을 수 없음"
 	}
 	// ls-remote filters by pattern, so the peeled line of an annotated tag
 	// (refs/tags/<ref>^{}) is only listed when asked for explicitly.
-	out, err := runGit(ctx, gitBin, gitCall{Args: []string{"ls-remote"}, Pos: []string{normalizeRepo(repo), ref, ref + "^{}"}, Timeout: gitLsRemoteTimeout})
+	out, err := runGit(ctx, gitBin, gitCall{Args: []string{"ls-remote"}, Pos: []string{fetchRepo, ref, ref + "^{}"}, Timeout: gitLsRemoteTimeout})
 	if err != nil {
-		return RemoteUnknown, ""
+		return RemoteUnknown, "", lsRemoteReason(err)
 	}
 	remote := pickLsRemote(out, ref)
 	if remote == "" {
-		return RemoteUnknown, ""
+		return RemoteUnknown, "", "ref가 원격에 없음"
 	}
 	if strings.EqualFold(remote, commit) {
-		return RemoteLatest, remote
+		return RemoteLatest, remote, ""
 	}
-	return RemoteBehind, remote
+	return RemoteBehind, remote, ""
+}
+
+// lsRemoteReason classifies a failed ls-remote for `config status`.
+func lsRemoteReason(err error) string {
+	var ge *gitError
+	if !errors.As(err, &ge) {
+		return err.Error()
+	}
+	switch classifyGit(ge.Stderr, ge.TimedOut) {
+	case failNetwork:
+		if ge.TimedOut {
+			return "시간 초과"
+		}
+		return "연결 실패"
+	case failAuth:
+		return "인증 실패"
+	case failTLS:
+		return "서버 인증서 확인 실패"
+	case failServer:
+		return "저장소 서버 오류"
+	case failRef:
+		return "ref가 원격에 없음"
+	}
+	if l := gitReasons(RedactGitStderr(ge.Stderr)); l != "" {
+		return l
+	}
+	return fmt.Sprint(ge.Err)
 }
 
 // pickLsRemote selects the commit of ref from ls-remote output, preferring
