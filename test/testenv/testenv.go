@@ -146,7 +146,9 @@ func New(t *testing.T) *Env {
 
 // unsetVars are removed from the environment by New (spec 9.2): AWS
 // endpoint selection, which would move presigned token hosts or STS calls
-// away from the fixtures, and the dkctltest allowed_signers override.
+// away from the fixtures, the dkctltest allowed_signers override, and the
+// dkctl variables that change what `dkctl eks token` writes to stderr (a
+// developer's DKCTL_LOG_LEVEL, a DKCTL_EXEC_LOG left over from dkctl tui).
 var unsetVars = []string{
 	"AWS_ENDPOINT_URL",
 	"AWS_ENDPOINT_URL_EKS",
@@ -163,6 +165,8 @@ var unsetVars = []string{
 	"AWS_CONTAINER_AUTHORIZATION_TOKEN",
 	"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
 	"DKCTL_TEST_ALLOWED_SIGNERS",
+	"DKCTL_LOG_LEVEL",
+	"DKCTL_EXEC_LOG",
 }
 
 // isGitVar reports whether name is a git environment variable that tests

@@ -7,6 +7,7 @@ package integration
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/ideyedi/dkctl/internal/eksauth"
 	"github.com/ideyedi/dkctl/internal/eksauth/fakests"
 	"github.com/ideyedi/dkctl/internal/home"
 	"github.com/ideyedi/dkctl/internal/standard"
@@ -154,8 +156,16 @@ func TestUseSwitchesContextsAndKeepsRWAcrossSync(t *testing.T) {
 	if r := e.Run(bin, "use", "beta", "--rw"); r.Code != 1 || !strings.Contains(r.Stderr, "쓰기(rw) 권한이 정의되어 있지 않습니다") {
 		t.Fatalf("use beta --rw: exit %d\n%s", r.Code, r.Combined())
 	}
-	if r := e.Run(bin, "use", "nope"); r.Code != 1 || !strings.Contains(r.Stderr, "카탈로그에 없습니다") {
+	if r := e.Run(bin, "use", "nope"); r.Code != 1 || !strings.Contains(r.Stderr, `카탈로그에 없는 클러스터입니다: "nope". 사용 가능: `) {
 		t.Fatalf("use nope: exit %d\n%s", r.Code, r.Combined())
+	}
+	// A context name instead of a cluster name gets the right command.
+	if r := e.Run(bin, "use", "alpha-rw"); r.Code != 1 || !strings.Contains(r.Stderr, "클러스터 이름을 지정하세요: dkctl use alpha --rw") {
+		t.Fatalf("use alpha-rw: exit %d\n%s", r.Code, r.Combined())
+	}
+	// No argument: a Korean usage error pointing at the cluster list.
+	if r := e.Run(bin, "use"); r.Code != 1 || !strings.Contains(r.Stderr, "클러스터 이름을 지정하세요: dkctl use <cluster> [--rw] (목록: dkctl clusters)") {
+		t.Fatalf("use without argument: exit %d\n%s", r.Code, r.Combined())
 	}
 }
 
@@ -221,6 +231,10 @@ func TestUseWaitsForStandardLock(t *testing.T) {
 		}
 		if !strings.Contains(r.res.Stdout, "현재 컨텍스트: beta-ro") {
 			t.Fatalf("unexpected stdout: %q", r.res.Stdout)
+		}
+		// The wait is announced instead of looking like a hang.
+		if !strings.Contains(r.res.Stderr, "다른 dkctl 작업(sync/apply)이 끝나기를 기다리는 중입니다(최대 30초)") {
+			t.Fatalf("no waiting notice on stderr: %q", r.res.Stderr)
 		}
 	case <-time.After(60 * time.Second):
 		t.Fatal("use did not finish after the lock was released")
@@ -368,5 +382,124 @@ profiles:
 	r = e.RunCmd(bin, []string{"auth", "whoami", "--context", "beta-ro"}, "AWS_ENDPOINT_URL_STS="+srv.URL, "DKCTL_NONINTERACTIVE=1")
 	if r.Code != 0 || !strings.Contains(r.Stdout, "Arn:") {
 		t.Fatalf("whoami after login: exit %d\n%s", r.Code, r.Combined())
+	}
+	// beta's catalog account is the fake STS account: no warning.
+	if strings.Contains(r.Stderr, "계정") {
+		t.Fatalf("unexpected account warning: %q", r.Stderr)
+	}
+}
+
+// tokenCreatedAt reads createdAt of a token cache file (plain JSON on Unix).
+func tokenCreatedAt(t *testing.T, path string) string {
+	t.Helper()
+	var e struct {
+		CreatedAt string `json:"createdAt"`
+	}
+	if err := json.Unmarshal([]byte(testenv.ReadFile(t, path)), &e); err != nil || e.CreatedAt == "" {
+		t.Fatalf("token cache %s: %v", path, err)
+	}
+	return e.CreatedAt
+}
+
+// TestLoginRefreshesTokenAndChecksAccount: a second `dkctl login` issues a
+// new token from the new credentials instead of serving the cached one
+// (6.1.8), and login/whoami warn when the authenticated account is not the
+// catalog account of the cluster.
+func TestLoginRefreshesTokenAndChecksAccount(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("MFA prompt needs a Unix pseudo-terminal")
+	}
+	e, bin, _ := useSetup(t)
+	testenv.WriteFile(t, filepath.Join(e.DkctlHome, "config.yaml"), `apiVersion: dkctl/v1
+kind: UserConfig
+standard:
+  repo: ""
+  ref: ""
+profiles:
+  alpha:
+    ro: role-mfa
+  beta:
+    ro: role-mfa
+`)
+	mustRun(t, e, bin, "config", "apply")
+	srv := fakests.New()
+	defer srv.Close()
+	sts := "AWS_ENDPOINT_URL_STS=" + srv.URL
+	tokPath := eksauth.TokenCachePath(home.Paths{Root: e.DkctlHome}, "role-mfa", "beta-eks", "us-west-2")
+
+	r, tty := eksRunPTY(t, e, bin, []string{"login", "beta"}, eksMFACode+"\n", sts)
+	if r.Code != 0 {
+		t.Fatalf("first login: exit %d\n%s", r.Code, tty)
+	}
+	first := tokenCreatedAt(t, tokPath)
+	if strings.Contains(tty, "계정(") {
+		t.Fatalf("unexpected account warning: %q", tty)
+	}
+	time.Sleep(10 * time.Millisecond)
+	r, tty = eksRunPTY(t, e, bin, []string{"login", "beta"}, eksMFACode+"\n", sts)
+	if r.Code != 0 {
+		t.Fatalf("second login: exit %d\n%s", r.Code, tty)
+	}
+	if calls := srv.AssumeRoleCalls(); len(calls) != 2 {
+		t.Fatalf("each login must assume the role once: %d calls", len(calls))
+	}
+	if second := tokenCreatedAt(t, tokPath); second == first {
+		t.Fatalf("second login served the cached token (createdAt %s)", first)
+	}
+
+	// alpha's catalog account (123456789012) is not the fake STS account.
+	want := "경고: 클러스터 alpha의 계정(123456789012)과 인증된 계정(" + fakests.Account + ")이 다릅니다. 프로필 설정을 확인하세요."
+	r, tty = eksRunPTY(t, e, bin, []string{"login", "alpha"}, eksMFACode+"\n", sts)
+	if r.Code != 0 || !strings.Contains(tty, want) {
+		t.Fatalf("login alpha: exit %d\n%s", r.Code, tty)
+	}
+	w := e.RunCmd(bin, []string{"auth", "whoami", "--context", "alpha-ro"}, sts, "DKCTL_NONINTERACTIVE=1")
+	if w.Code != 0 || !strings.Contains(w.Stderr, want) {
+		t.Fatalf("whoami alpha-ro: exit %d\n%s", w.Code, w.Combined())
+	}
+}
+
+// TestAuthProfilesFailsOnUnusableProfiles: a required profile that exists
+// but cannot be resolved (source_profile cycle) fails the check like a
+// missing one, and a missing profile names the files that were read.
+func TestAuthProfilesFailsOnUnusableProfiles(t *testing.T) {
+	e, bin, _ := useSetup(t)
+	testenv.WriteFile(t, filepath.Join(e.DkctlHome, "config.yaml"), `apiVersion: dkctl/v1
+kind: UserConfig
+standard:
+  repo: ""
+  ref: ""
+profiles:
+  alpha:
+    ro: cycle-a
+    rw: static
+  beta:
+    ro: static
+`)
+	r := e.Run(bin, "auth", "profiles")
+	if r.Code != 1 || !strings.Contains(r.Stderr, "사용할 수 없는 프로필이 1개 있습니다") {
+		t.Fatalf("cycle: exit %d\n%s", r.Code, r.Combined())
+	}
+	if strings.Contains(r.Stdout, "NO") {
+		t.Fatalf("EXISTS column must use yes/no:\n%s", r.Stdout)
+	}
+	testenv.WriteFile(t, filepath.Join(e.DkctlHome, "config.yaml"), `apiVersion: dkctl/v1
+kind: UserConfig
+standard:
+  repo: ""
+  ref: ""
+profiles:
+  alpha:
+    ro: no-such-profile
+    rw: static
+  beta:
+    ro: static
+`)
+	r = e.Run(bin, "auth", "profiles")
+	if r.Code != 1 || !strings.Contains(r.Stderr, "AWS 설정 파일에 없는 프로필이 1개 있습니다(확인한 파일: "+e.AWSConfig+", "+e.AWSCredentials+")") {
+		t.Fatalf("missing: exit %d\n%s", r.Code, r.Combined())
+	}
+	if !strings.Contains(r.Stdout, "no-such-profile") || !strings.Contains(r.Stdout, " no ") {
+		t.Fatalf("table:\n%s", r.Stdout)
 	}
 }

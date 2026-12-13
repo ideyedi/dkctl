@@ -80,6 +80,10 @@ clusters:
 	if !strings.Contains(string(res.Data), "dkctl-it-ro") {
 		t.Fatalf("generated kubeconfig lacks the ro context:\n%s", res.Data)
 	}
+	// Spec 6.1.3: exactly these exec args, nothing older binaries reject.
+	if args := res.Config.AuthInfos["dkctl-it-ro"].Exec.Args; strings.Join(args, " ") != "eks token --cluster-name "+eksCluster+" --region "+eksRegion+" --profile static" {
+		t.Fatalf("exec args %v", args)
+	}
 
 	r := e.RunCmd(bin, []string{"--log-level", "debug", "kubectl", "--kubeconfig", kc, "get", "--raw", "/version"},
 		"DKCTL_EXTRA_ENDPOINT_HOSTS=127.0.0.1")

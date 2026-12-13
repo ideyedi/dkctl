@@ -49,6 +49,12 @@ func TestKubectlE2ECompletionResources(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^:[0-9]+$`).MatchString(r.Stdout) {
 		t.Fatalf("no directive line:\n%s", r.Stdout)
 	}
+	// dkctl global flags before "kubectl" (spec 5.1) do not stop the
+	// delegation; --home is applied (the cluster is in ~/.kube/config).
+	r = e.Run(bin, "__complete", "--home", filepath.Join(t.TempDir(), "other"), "--log-level", "debug", "kubectl", "get", "po")
+	if r.Code != 0 || !regexp.MustCompile(`(?m)^pods(\t|$)`).MatchString(r.Stdout) {
+		t.Fatalf("__complete after global flags:\n%s", r.Combined())
+	}
 }
 
 func TestKubectlE2EApplyDelete(t *testing.T) {

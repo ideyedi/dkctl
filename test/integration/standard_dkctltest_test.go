@@ -62,9 +62,16 @@ func TestSyncSignatureVerification(t *testing.T) {
 			bad := r.commit(name, func(dir string) {
 				editFile(t, filepath.Join(dir, "k9s", "aliases.yaml"), "dp: apps/v1/deployments", "dp: apps/v1/deployments\n  x"+strings.ReplaceAll(name, " ", "")+": v1/pods")
 			})
-			_, _, err := syncOut(t, p, standard.SyncOptions{})
+			_, errs, err := syncOut(t, p, standard.SyncOptions{})
 			if standard.ExitCodeOf(err) != standard.ExitSignature || !strings.HasPrefix(err.Error(), "표준 설정 서명 검증 실패: 커밋 "+bad) {
 				t.Fatalf("got %v", err)
+			}
+			if sign != "" {
+				// git's "Good ... signature" line must not be shown for a
+				// key outside allowed_signers.
+				if strings.Contains(errs, "Good") || !strings.Contains(errs, "서명 키(SHA256:") || !strings.Contains(errs, "허용 목록(allowed_signers)에 없습니다") {
+					t.Errorf("unknown key stderr: %q", errs)
+				}
 			}
 			if !strings.HasSuffix(err.Error(), "기존 설정 유지: "+good[:12]) {
 				t.Errorf("suffix: %q", err.Error())
@@ -134,7 +141,8 @@ func TestSyncApplyFailureRestoresPrevious(t *testing.T) {
 	})
 	t.Cleanup(restore2)
 	_, _, err = syncOut(t, p, standard.SyncOptions{})
-	if err == nil || !strings.Contains(err.Error(), "이전 설정 재적용도 실패했습니다") || !strings.Contains(err.Error(), "dkctl config apply") {
+	// The same error of both applies is shown once.
+	if err == nil || !strings.Contains(err.Error(), "이전 설정 재적용도 같은 오류로 실패했습니다") || strings.Count(err.Error(), "always fails") != 1 || !strings.Contains(err.Error(), "dkctl config apply") {
 		t.Fatalf("got %v", err)
 	}
 }

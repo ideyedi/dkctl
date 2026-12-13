@@ -20,6 +20,8 @@ var leakyVars = map[string]string{
 	"AWS_STS_REGIONAL_ENDPOINTS":          "legacy",
 	"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true",
 	"DKCTL_TEST_ALLOWED_SIGNERS":          "/nonexistent/allowed_signers",
+	"DKCTL_LOG_LEVEL":                     "debug",
+	"DKCTL_EXEC_LOG":                      "/nonexistent/exec-credential.log",
 	"GIT_DIR":                             "/nonexistent/.git",
 	"GIT_WORK_TREE":                       "/nonexistent",
 	"GIT_INDEX_FILE":                      "/nonexistent/.git/index",

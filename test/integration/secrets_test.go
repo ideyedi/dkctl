@@ -8,6 +8,8 @@ package integration
 import (
 	"encoding/pem"
 	"errors"
+	"html"
+	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
 	"net/url"
@@ -214,4 +216,31 @@ profiles:
 	}
 	assertNoSecrets(t, "whoami stdout", w.Stdout, secrets)
 	assertNoSecrets(t, "whoami stderr", w.Stderr, secrets)
+
+	// An STS endpoint (a proxy or emulator set with AWS_ENDPOINT_URL_STS)
+	// that quotes the signed request in its error message: the cached
+	// session token, signature and credential scope must not be echoed
+	// into the error or the debug log.
+	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		w.WriteHeader(http.StatusForbidden)
+		msg := "The request signature we calculated does not match. Canonical request: POST / x-amz-security-token:" +
+			r.Header.Get("X-Amz-Security-Token") + " Authorization: " + r.Header.Get("Authorization") +
+			" X-Amz-Credential=" + fakests.AccessKeyID + "/20261212/us-east-1/sts/aws4_request&X-Amz-Signature=0123456789abcdef0123456789abcdef&X-Amz-Security-Token=" + url.QueryEscape(fakests.SessionToken)
+		_, _ = w.Write([]byte(`<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>SignatureDoesNotMatch</Code><Message>` + html.EscapeString(msg) + `</Message></Error><RequestId>00000000-0000-0000-0000-000000000005</RequestId></ErrorResponse>`))
+	}))
+	defer echo.Close()
+	w = e.RunCmd(bin, []string{"--log-level", "debug", "auth", "whoami", "--context", "beta-ro"}, "AWS_ENDPOINT_URL_STS="+echo.URL, "DKCTL_NONINTERACTIVE=1")
+	if w.Code != 1 || !strings.Contains(w.Stderr, "STS GetCallerIdentity: SignatureDoesNotMatch (HTTP 403)") {
+		t.Fatalf("whoami against the echoing endpoint: exit %d\n%s", w.Code, w.Combined())
+	}
+	echoed := map[string]string{
+		"session token (query)": url.QueryEscape(fakests.SessionToken),
+		"signature":             "0123456789abcdef0123456789abcdef",
+	}
+	for k, v := range secrets {
+		echoed[k] = v
+	}
+	assertNoSecrets(t, "whoami stderr (echoing STS)", w.Stderr, echoed)
+	assertNoSecrets(t, "whoami stdout (echoing STS)", w.Stdout, echoed)
 }

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/creack/pty"
 	"golang.org/x/term"
+	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/ideyedi/dkctl/internal/eksauth"
 	"github.com/ideyedi/dkctl/internal/eksauth/fakests"
@@ -214,20 +216,198 @@ func TestEKSTokenErrors(t *testing.T) {
 	if n := len(srv.AssumeRoleCalls()); n != 0 {
 		t.Fatalf("AssumeRole must not be called without MFA input (%d)", n)
 	}
+
+	// Spec 6.1.4 messages, verbatim. Without a synced catalog that maps
+	// the profile to a dkctl cluster, '<cluster>' stays as written (never
+	// the EKS name).
+	r = e.RunCmd(bin, eksTokenArgs("role-mfa"), sts)
+	if r.Code != 1 || !strings.Contains(r.Stderr, "MFA 입력이 필요하지만 대화형 터미널이 아닙니다. 먼저 'dkctl login <cluster>'를 실행하세요.\n") || strings.Contains(r.Stderr, "dkctl login "+eksCluster) {
+		t.Fatalf("MFA hint without cluster name: %s", r.Combined())
+	}
+	r = e.RunCmd(bin, eksTokenArgs("sso-legacy"), sts)
+	if r.Code != 1 || !strings.Contains(r.Stderr, "SSO 세션이 만료되었습니다. 'dkctl login <cluster>' 또는 'aws sso login --profile sso-legacy'를 실행하세요.\n") {
+		t.Fatalf("sso hint: %s", r.Combined())
+	}
+	// The hint-only flags a development build wrote are still accepted.
+	r = e.RunCmd(bin, eksTokenArgs("role-mfa", "--dkctl-cluster", "kq", "--dkctl-rw"), sts)
+	if r.Code != 1 || !strings.Contains(r.Stderr, "먼저 'dkctl login kq --rw'를 실행하세요.\n") {
+		t.Fatalf("rw login hint: %s", r.Combined())
+	}
+
+	// Empty or malformed required values are usage errors (6.1.4).
+	for _, args := range [][]string{
+		{"eks", "token", "--cluster-name", "", "--region", eksRegion, "--profile", "static"},
+		{"eks", "token", "--cluster-name", eksCluster, "--region", " ", "--profile", "static"},
+	} {
+		r = e.Run(bin, args...)
+		if r.Code != 1 || r.Stdout != "" || !strings.Contains(r.Stderr, "--cluster-name/--region/--profile 값이 비어 있습니다") {
+			t.Fatalf("%q: %s", args, r.Combined())
+		}
+	}
+	r = e.Run(bin, "eks", "token", "--cluster-name", eksCluster, "--region", "us east 1", "--profile", "static")
+	if r.Code != 1 || r.Stdout != "" || !strings.Contains(r.Stderr, `--region 값이 올바르지 않습니다: "us east 1"`) {
+		t.Fatalf("bad region: %s", r.Combined())
+	}
 }
 
-// eksRunPTY runs dkctl with stdin and stderr on a pseudo-terminal (echo
-// off) and stdout captured separately; input is typed once the MFA prompt
-// appears.
+// TestEKSTokenExecLog: under dkctl tui (DKCTL_EXEC_LOG set) the plugin's
+// error goes to the log file. While k9s drives the terminal (raw mode)
+// nothing is written over its screen; when the terminal is in line mode
+// (kubectl edit/exec or a shell plugin started from k9s) or stderr is not a
+// terminal, the error still reaches stderr (spec 6.1.4).
+func TestEKSTokenExecLog(t *testing.T) {
+	e, bin := eksSetup(t)
+	srv := fakests.New()
+	defer srv.Close()
+	logPath := filepath.Join(e.DkctlHome, "logs", "k9s", "exec-credential.log")
+	env := []string{"AWS_ENDPOINT_URL_STS=" + srv.URL, "DKCTL_NONINTERACTIVE=1", "DKCTL_EXEC_LOG=" + logPath}
+	const msg = "오류: MFA 입력이 필요하지만 대화형 터미널이 아닙니다. 먼저 'dkctl login kq --rw'를 실행하세요."
+	args := eksTokenArgs("role-mfa", "--dkctl-cluster", "kq", "--dkctl-rw")
+	logged := func(n int) {
+		t.Helper()
+		b, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(string(b), " "+msg+" (eks token "); got != n {
+			t.Fatalf("exec log has %d error lines, want %d:\n%s", got, n, b)
+		}
+	}
+
+	// stderr is a pipe: both.
+	r := e.RunCmd(bin, args, env...)
+	if r.Code != 1 || r.Stdout != "" || !strings.Contains(r.Stderr, msg) {
+		t.Fatalf("pipe: exit %d\n%s", r.Code, r.Combined())
+	}
+	logged(1)
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// A terminal in line mode: both.
+	r, tty := eksRunPTYMode(t, e, bin, args, "", false, env...)
+	if r.Code != 1 || r.Stdout != "" || !strings.Contains(tty, msg) {
+		t.Fatalf("cooked terminal: exit %d\n%s", r.Code, tty)
+	}
+	logged(2)
+	// The k9s screen (raw mode): the log only.
+	r, tty = eksRunPTYMode(t, e, bin, args, "", true, env...)
+	if r.Code != 1 || r.Stdout != "" || tty != "" {
+		t.Fatalf("raw terminal: exit %d, want 1 with nothing on the screen\n%q", r.Code, tty)
+	}
+	logged(3)
+}
+
+// TestEKSTokenLoginHintFromCatalog: the generated kubeconfig carries only
+// the spec 6.1.3 exec args, and `eks token` still names the dkctl cluster
+// and --rw in its login hint by looking the profile up in the synced
+// catalog.
+func TestEKSTokenLoginHintFromCatalog(t *testing.T) {
+	e, bin, _ := useSetup(t)
+	testenv.WriteFile(t, filepath.Join(e.DkctlHome, "config.yaml"), `apiVersion: dkctl/v1
+kind: UserConfig
+standard:
+  repo: ""
+  ref: ""
+profiles:
+  alpha:
+    rw: role-mfa
+`)
+	mustRun(t, e, bin, "config", "apply")
+	cfg, err := clientcmd.LoadFromFile(filepath.Join(e.DkctlHome, "kubeconfig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "eks token --cluster-name alpha-eks --region us-east-1 --profile role-mfa"
+	if got := strings.Join(cfg.AuthInfos["dkctl-alpha-rw"].Exec.Args, " "); got != want {
+		t.Fatalf("exec args %q, want %q", got, want)
+	}
+	srv := fakests.New()
+	defer srv.Close()
+	r := e.RunCmd(bin, []string{"eks", "token", "--cluster-name", "alpha-eks", "--region", "us-east-1", "--profile", "role-mfa"},
+		"AWS_ENDPOINT_URL_STS="+srv.URL, "DKCTL_NONINTERACTIVE=1")
+	if r.Code != 1 || r.Stdout != "" || !strings.Contains(r.Stderr, "MFA 입력이 필요하지만 대화형 터미널이 아닙니다. 먼저 'dkctl login alpha --rw'를 실행하세요.\n") {
+		t.Fatalf("exit %d\n%s", r.Code, r.Combined())
+	}
+	// `dkctl login` itself without a terminal does not point back at
+	// itself.
+	r = e.RunCmd(bin, []string{"login", "alpha", "--rw"}, "AWS_ENDPOINT_URL_STS="+srv.URL)
+	if r.Code != 1 || !strings.Contains(r.Stderr, "MFA 입력이 필요하지만 대화형 터미널이 아닙니다. 터미널(TTY)에서 직접 실행하세요.") || strings.Contains(r.Stderr, "'dkctl login") {
+		t.Fatalf("login without a terminal: exit %d\n%s", r.Code, r.Combined())
+	}
+}
+
+// TestEKSTokenMFACodeNotEchoed types the MFA code on a terminal in cooked
+// mode with echo on, as in a shell: the code must not appear on the screen
+// (spec 12.4), and the terminal must get its echo back afterwards.
+func TestEKSTokenMFACodeNotEchoed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pty tests need a Unix pseudo-terminal")
+	}
+	e, bin := eksSetup(t)
+	srv := fakests.New()
+	defer srv.Close()
+	r, ttyOut := eksRunPTYMode(t, e, bin, eksTokenArgs("role-mfa"), eksMFACode+"\n", false, "AWS_ENDPOINT_URL_STS="+srv.URL)
+	if r.Code != 0 {
+		t.Fatalf("exit %d\n%s", r.Code, r.Combined())
+	}
+	eksParse(t, r)
+	if calls := srv.AssumeRoleCalls(); len(calls) != 1 || calls[0].TokenCode != eksMFACode {
+		t.Fatalf("AssumeRole calls %+v", calls)
+	}
+	if strings.Contains(ttyOut, eksMFACode) {
+		t.Fatalf("MFA code echoed on the terminal: %q", ttyOut)
+	}
+}
+
+// TestEKSTokenMFACtrlD presses ^D at the MFA prompt on a terminal in
+// cooked mode: dkctl must stop at once with a clear message instead of
+// waiting for the input timeout.
+func TestEKSTokenMFACtrlD(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pty tests need a Unix pseudo-terminal")
+	}
+	e, bin := eksSetup(t)
+	srv := fakests.New()
+	defer srv.Close()
+	start := time.Now()
+	r, ttyOut := eksRunPTYMode(t, e, bin, eksTokenArgs("role-mfa"), "\x04", false, "AWS_ENDPOINT_URL_STS="+srv.URL)
+	if r.Code != 1 || r.Stdout != "" {
+		t.Fatalf("exit %d, stdout %q\n%s", r.Code, r.Stdout, ttyOut)
+	}
+	if !strings.Contains(ttyOut, "MFA 코드를 읽을 수 없습니다: EOF") {
+		t.Fatalf("terminal output %q", ttyOut)
+	}
+	if d := time.Since(start); d > 20*time.Second {
+		t.Fatalf("^D took %s", d)
+	}
+	if calls := srv.AssumeRoleCalls(); len(calls) != 0 {
+		t.Fatalf("AssumeRole calls %+v", calls)
+	}
+}
+
+// eksRunPTY runs dkctl with stdin and stderr on a pseudo-terminal (raw
+// mode, echo off) and stdout captured separately; input is typed once the
+// MFA prompt appears.
 func eksRunPTY(t *testing.T, e *testenv.Env, bin string, args []string, input string, extra ...string) (testenv.Result, string) {
+	t.Helper()
+	return eksRunPTYMode(t, e, bin, args, input, true, extra...)
+}
+
+// eksRunPTYMode is eksRunPTY; with raw false the terminal stays in cooked
+// mode with echo on, like an interactive shell. The input is typed the
+// moment the prompt appears, with no delay: dkctl must turn echo off
+// before it prints the prompt.
+func eksRunPTYMode(t *testing.T, e *testenv.Env, bin string, args []string, input string, raw bool, extra ...string) (testenv.Result, string) {
 	t.Helper()
 	ptmx, tty, err := pty.Open()
 	if err != nil {
 		t.Skipf("pty unavailable: %v", err)
 	}
 	defer ptmx.Close()
-	if _, err := term.MakeRaw(int(tty.Fd())); err != nil { //nolint:gosec
-		t.Fatal(err)
+	if raw {
+		if _, err := term.MakeRaw(int(tty.Fd())); err != nil { //nolint:gosec
+			t.Fatal(err)
+		}
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Env = e.Environ(extra...)

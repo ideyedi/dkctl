@@ -224,7 +224,7 @@ func noLeftovers(t *testing.T, p home.Paths) {
 	t.Helper()
 	entries, _ := os.ReadDir(p.StandardDir())
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".old-") || strings.HasPrefix(e.Name(), ".staging-") {
+		if strings.HasPrefix(e.Name(), ".old-") || strings.HasPrefix(e.Name(), ".staging-") || strings.HasPrefix(e.Name(), ".verify-") {
 			t.Errorf("leftover %s", e.Name())
 		}
 	}

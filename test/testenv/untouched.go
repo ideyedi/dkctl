@@ -187,8 +187,12 @@ func snapshot(t *testing.T, roots []string) map[string]fileState {
 // mtime and mode of everything under WatchedRoots, and registers a cleanup
 // that fails the test if any watched file changed or any new file or
 // directory appeared. Paths in exclude (files or directories, absolute)
-// are ignored; use this only for the D10 exception (a user-file entry
-// changed by the user's own `kubectl config` command, spec 9.4).
+// are ignored; use this only for writes of a kubectl command the test runs
+// as the user (upstream behaviour, not dkctl's own writes): the D10
+// exception (a user-file entry changed by the user's own `kubectl config`
+// command, spec 9.4; exclude that kubeconfig only) and the kuberc written
+// by the user's own `kubectl kuberc set` (exclude the kuberc only). Tests
+// that do not run such a command must not exclude anything.
 func (e *Env) AssertUntouched(exclude ...string) {
 	e.t.Helper()
 	e.SeedUserFiles()

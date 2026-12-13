@@ -64,7 +64,8 @@ func TestSyncStandardKubeconfigAndK9s(t *testing.T) {
 		t.Fatal("dkctl-alpha-rw exec user missing")
 	}
 	wantArgs := "eks token --cluster-name alpha-eks --region us-east-1 --profile dkctl-alpha-rw"
-	if strings.Join(u.Exec.Args, " ") != wantArgs {
+	// Hint-only flags (--dkctl-cluster, ...) may follow the token flags.
+	if !strings.HasPrefix(strings.Join(u.Exec.Args, " ")+" ", wantArgs+" ") {
 		t.Errorf("exec args %q", u.Exec.Args)
 	}
 	if len(u.Exec.Env) == 0 || u.Exec.Env[0].Name != "DKCTL_HOME" || u.Exec.Env[0].Value != e.DkctlHome {
@@ -401,10 +402,13 @@ func TestRecoverStandardInterruptions(t *testing.T) {
 		t.Error("case 2: .old-* kept")
 	}
 
-	// 3. Staging older than 24 hours is removed, a fresh one kept.
+	// 3. Staging and verify leftovers are removed whatever their age:
+	// recovery holds the lock, so no running sync owns them (6.2.6 only
+	// requires the ones older than 24 hours).
 	stale := filepath.Join(p.StandardDir(), ".staging-111")
 	fresh := filepath.Join(p.StandardDir(), ".staging-222")
-	for _, d := range []string{stale, fresh} {
+	verify := filepath.Join(p.StandardDir(), ".verify-333")
+	for _, d := range []string{stale, fresh, verify} {
 		if err := os.MkdirAll(filepath.Join(d, ".git"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -416,12 +420,27 @@ func TestRecoverStandardInterruptions(t *testing.T) {
 	if err := standard.Recover(p, &errs); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-		t.Error("case 3: stale staging kept")
+	for _, d := range []string{stale, fresh, verify} {
+		if _, err := os.Stat(d); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("case 3: %s kept", filepath.Base(d))
+		}
 	}
+	// A staging directory of a sync that holds the lock is left alone.
+	l, err := standard.Lock(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fresh, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := standard.Recover(p, &errs); err != nil {
+		t.Fatal(err)
+	}
+	l.Unlock()
 	if _, err := os.Stat(fresh); err != nil {
-		t.Error("case 3: fresh staging removed")
+		t.Error("case 3: staging of a running sync removed")
 	}
+	_ = os.RemoveAll(fresh)
 }
 
 func TestApplyDetectsLocalTamper(t *testing.T) {
