@@ -41,6 +41,27 @@ make snapshot     # dist/ (GoReleaser snapshot, 6개 타깃)
 
 릴리스(배포 업로드)는 하지 않습니다. 바이너리는 GitHub Actions 아티팩트나 소스 빌드로 받습니다.
 
+## 남은 작업
+
+첫 릴리스 전에 저장소 소유자가 할 일입니다.
+
+### 소유자 작업
+
+- [ ] `internal/standard/trust/allowed_signers`에 표준 설정 저장소의 SSH 서명 키를 넣습니다. 지금은 비어 있어 서명 검증을 통과하는 커밋이 없습니다. 형식은 [표준 설정 저장소](docs/standard-repo.md)를 참고하세요.
+- [ ] `v0.1.0` 태그를 정리합니다. 지금 로컬 태그는 QA 수정 이전 커밋을 가리킵니다. 최신 커밋으로 다시 붙인 뒤 push합니다.
+- [ ] main 브랜치를 push합니다.
+
+### 결정이 필요한 항목
+
+- [ ] **k9s 포크 추가 패치(P6 이후).** 다음 동작은 포크 코드를 고쳐야 바뀝니다. 그대로 둘지, 패치로 고칠지 정해야 합니다.
+  - k9s 헤더에 `K9s Rev: v0.0.0`이 표시됩니다. `-dkctl.N` 접미사를 버전으로 인식하지 못하기 때문입니다.
+  - `dkctl tui version`과 `dkctl tui info`는 파이프로 보내거나 `NO_COLOR`가 있어도 색을 출력합니다.
+  - SIGHUP을 받으면 k9s가 바로 종료되어 터미널이 복구되지 않습니다.
+  - 사용자가 `--token`을 주면 k9s debug 로그에 그 값이 kubectl 인자로 남습니다.
+- [ ] **내장 kubectl의 `gitCommit`.** 지금은 `$Format:%H$`로 표시됩니다. 명세 5.2.3대로 주입하지 않은 결과입니다. 주입할지 정해야 합니다.
+- [ ] **dkctl 홈이 없을 때 kubectl 캐시 위치(D9).** `--kubeconfig`나 passthrough 모드로 실행하면 kubectl 캐시가 upstream 위치인 `~/.kube/cache`에 생깁니다. 허용할지, 오류로 끝낼지, 임시 디렉터리를 쓸지 정해야 합니다. 자세한 내용은 [아키텍처](docs/architecture.md)의 명세와 다른 점 9번에 있습니다.
+- [ ] **`dkctl kubectl kuberc set`(D10).** 사용자가 직접 실행하면 upstream대로 `~/.kube/kuberc`에 씁니다. 불변 대상의 예외로 명시할지 정해야 합니다. 자세한 내용은 [아키텍처](docs/architecture.md)의 명세와 다른 점 13번에 있습니다.
+
 ## 라이선스
 
 Apache License 2.0. [LICENSE](LICENSE), [NOTICE](NOTICE)를 참고하세요.
