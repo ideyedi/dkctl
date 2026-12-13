@@ -46,10 +46,11 @@ dkctl은 IAM 역할로 EKS에 인증합니다(`dkctl eks token`이 `sts:GetCalle
 ## 6. dkctl 쪽 확인
 
 ```bash
-dkctl auth profiles                       # 필요한 AWS 프로필이 ~/.aws/config에 있는지
-dkctl login <cluster>                     # SSO 로그인 또는 MFA 자격증명 발급
+dkctl auth profiles                       # 필요한 AWS 프로필이 AWS 설정 파일(AWS_CONFIG_FILE 등)에 있고 쓸 수 있는지
+dkctl login <cluster>                     # SSO 로그인 또는 MFA 자격증명 발급(rw는 --rw)
 dkctl auth whoami --context <cluster>-ro  # 어떤 IAM 주체로 인증되는지
 dkctl kubectl --context <cluster>-ro get ns
 ```
 
 `Unauthorized`가 나오면 IAM 주체 ARN과 access entry의 principal ARN이 정확히 같은지(Identity Center 역할의 path 포함) 확인합니다.
+인증된 계정이 카탈로그의 `accountId`와 다르면 `login`과 `auth whoami`가 stderr에 경고합니다. 대개 프로필이 다른 계정을 가리키는 경우입니다.

@@ -25,7 +25,21 @@
         └── plugins.yaml
 ```
 
-저장소 안의 모든 항목은 일반 파일이나 디렉터리여야 합니다. 심볼릭 링크, 소켓 같은 특수 파일, `..`를 포함하는 경로가 있으면 sync가 검증 오류(종료 코드 13)로 실패합니다.
+저장소 안의 모든 항목은 일반 파일이나 디렉터리여야 합니다. 다음이 있으면 sync(`--dry-run` 포함)가 검증 오류(종료 코드 13)로 실패합니다.
+
+- 심볼릭 링크, 소켓 같은 특수 파일, `..`를 포함하는 경로
+- 대소문자만 다른 경로(예: `k9s/plugins/Dup.yaml`과 `k9s/plugins/dup.yaml`). macOS·Windows에서는 하나만 남아 OS마다 결과가 달라집니다.
+- `k9s/skins/`, `k9s/plugins/`, `k9s/clusters/<클러스터>/` 아래의 하위 디렉터리, 역슬래시(`\`)가 들어간 `k9s/` 경로
+- 1MiB보다 큰 `dkctl.yaml`, `clusters.yaml`, `k9s/` YAML 파일
+- 위 레이아웃의 이름과 대소문자만 다른 경로. 오류 메시지에 정확한 이름이 나옵니다.
+  - `K9s/`, `k9s/Config.yaml`, `k9s/Plugins/`, `k9s/Skins/`, `k9s/clusters/Alpha/`, `k9s/clusters/alpha/Hotkeys.yaml` 등:
+    macOS·Windows에서는 apply가 이런 파일도 읽지만 Linux에서는 무시하므로, OS와 관계없이 허용하지 않습니다.
+  - `AWS/config.example`, `aws/Config.example` 등: macOS·Windows에서만 `dkctl auth profiles --example`이 출력하므로
+    허용하지 않습니다.
+  - 최상위 `Dkctl.yaml`, `Clusters.yaml` 등: dkctl은 정확한 이름(`dkctl.yaml`, `clusters.yaml`)만 읽으므로 어떤 OS에서도
+    적용되지 않습니다. 정확한 이름으로 바꿉니다.
+
+`k9s/` 아래의 그 밖의 YAML 파일(위 레이아웃에 없는 이름, 예: `k9s/extra.yaml`, `k9s/config.yml`)은 적용되지 않으며 sync가 경고합니다.
 
 ## `dkctl.yaml`
 
@@ -59,7 +73,7 @@ clusters:
     description: "<설명>"
     eksName: <eks-cluster-name>       # 실제 EKS 클러스터 이름
     region: <aws-region>
-    accountId: "<12자리 계정 ID>"      # 따옴표로 감싼 문자열
+    accountId: "<12자리 계정 ID>"      # 따옴표로 감싼 문자열(따옴표가 없으면 숫자로 해석되어 앞자리 0이 사라집니다)
     endpoint: https://<id>.<suffix>.<region>.eks.amazonaws.com
     certificateAuthorityData: <base64 PEM>
     defaultNamespace: default
@@ -125,15 +139,32 @@ dkctl은 kubeconfig를 만들 때 AWS API를 부르지 않습니다.
   - 값은 `linux`, `darwin`, `windows`의 부분집합이어야 합니다. 그 밖의 값이 있으면 검증 오류입니다.
   - 키가 없으면 모든 OS에 배포됩니다. `command`가 `kubectl`이 아닌데 `x-dkctl-os`가 없으면 sync가 경고합니다(실패는 아님).
   - k9s에 넘기기 전에 `x-dkctl-os` 키는 지워집니다.
+- 플러그인과 핫키의 `shortCut`은 k9s 기본 단축키와 겹치지 않게 고릅니다. sync는 아래 키와 겹치면 경고합니다(실패는 아님).
+  - 모든 목록 화면의 키: `Shift-A`, `Shift-N`, `Shift-O`, `Shift-S`(정렬), `Ctrl-D`, `Ctrl-R`, `Ctrl-S`, `Ctrl-W`, `Ctrl-Z`,
+    `Ctrl-Space`, `Ctrl-\`, `Esc`, `Enter`, `/`, `space`, `c`, `d`, `e`, `q`, `y`. 플러그인과 핫키 모두 이 키와 겹치면
+    `override: true`가 없을 때 k9s가 불러오지 않습니다(`ui.logoless: true`이면 화면에 오류도 보이지 않습니다).
+  - 전역 키: `Ctrl-A`, `Ctrl-C`, `Ctrl-E`, `Ctrl-G`, `Ctrl-P`(k9s 설정 저장), `?`. k9s가 목록 화면보다 먼저 처리하므로
+    `override: true`를 지정해도 플러그인이나 핫키가 실행되지 않습니다. 다른 키를 고릅니다.
+  - k9s가 모르는 한 글자 키 이름: 한 글자 키는 `a`-`z`, `0`-`9`, `?`, `/`만 쓸 수 있습니다. `[`, `]`, `-`, `:`, 대문자(`X` 대신
+    `Shift-X`) 같은 키를 쓰면 k9s가 그 플러그인이나 핫키를 불러오지 않습니다.
+  - 화면별 단축키(예: pods의 `Shift-R`)는 검사하지 않으므로 k9s의 `?` 도움말로 확인합니다.
+- 플러그인에는 `shortCut`, `description`, `scopes`, `command`가 모두 있어야 합니다. 빠지면 `plugins.<이름>.<항목>: 필수 항목이 없습니다`로 검증 오류입니다.
 - 모든 k9s 파일은 OS 필터와 `x-dkctl-os` 제거 후 k9s 자체 JSON 스키마로도 검증됩니다.
 
 ## ref와 버전 고정
 
 - 기본 ref는 `stable` 브랜치입니다. 사용자는 `dkctl config sync --ref <브랜치|태그|전체 SHA>`로 고정할 수 있습니다.
-- SHA는 전체 40자리(SHA-1) 또는 64자리(SHA-256 저장소)만 받습니다. 7~39자리 16진수는 짧은 SHA로 보고 거부합니다.
-  따라서 **16진수 7~39자로만 된 이름의 브랜치·태그는 지원하지 않습니다.**
+- SHA는 전체 40자리(SHA-1) 또는 64자리(SHA-256 저장소)의 소문자 16진수만 받습니다. 7~39자리 16진수는 짧은 SHA로 보고 거부하고,
+  대문자가 섞인 전체 SHA는 소문자로 지정하라고 안내합니다. 따라서 **16진수 7~39자로만 된 이름의 브랜치·태그는 지원하지 않습니다.**
+- 주석 달린 태그의 객체 SHA(`git rev-parse <태그>`의 출력)는 커밋이 아니므로 ref 없음(종료 코드 12)으로 실패합니다.
+  태그 이름이나 커밋 SHA(`git rev-parse <태그>^{commit}`)를 지정합니다.
 - `-`로 시작하는 repo나 ref는 거부합니다.
-- 오프라인 사용자는 저장소 사본(로컬 경로 또는 `file://` URL)으로 `dkctl config sync --repo <경로>`를 실행할 수 있습니다. 서명 검증은 똑같이 적용됩니다.
+- repo로 받는 형식은 `https://`, `ssh://`, `file://`, scp 형식(`user@host:path`), 로컬 경로입니다. `http://`, `git://` 같은 그 밖의 스킴은 git을 실행하기 전에 거부합니다.
+- 오프라인 사용자는 저장소 사본(로컬 경로 또는 `file://` URL)으로 `dkctl config sync --repo <경로>`를 실행할 수 있습니다. `~/`는 사용자 홈으로 바뀌고,
+  로컬 경로는 절대 경로로 `config.yaml`에 저장됩니다. 서명 검증은 똑같이 적용됩니다.
+  사본은 `git clone`으로 만든 저장소(작업 트리, bare 저장소 또는 git bundle 파일)여야 합니다. "Download ZIP"으로 받은 압축 파일을 푼
+  디렉터리에는 커밋과 서명 정보가 없어 `git 저장소가 아닙니다: <경로>` 오류로 거부합니다.
+- `config.yaml`에 고정된 repo나 ref로 실패하면 오류 메시지가 그 사실과 `--ref`/`--repo` 지정이나 `dkctl config sync --unpin` 해제를 안내합니다.
 
 ## 커밋 서명
 
@@ -146,8 +177,17 @@ git commit -S -m "..."
 git verify-commit HEAD
 ```
 
-- 허용 목록에 없는 키로 서명했거나 서명이 없으면 sync가 종료 코드 14로 실패합니다.
-- 서명 검증에는 사용자 쪽 git 2.34 이상이 필요합니다.
+- 허용 목록에 없는 키로 서명했거나 서명이 없으면 sync가 종료 코드 14로 실패합니다. 허용 목록에 없는 키는
+  `서명 키(SHA256:…)가 이 dkctl 빌드의 허용 목록(allowed_signers)에 없습니다.`로 그 키의 지문을 알려 줍니다.
+- 서명 검증에는 사용자 쪽 git 2.34 이상과 OpenSSH의 `ssh-keygen`이 필요합니다. `ssh-keygen`이 없으면 sync가
+  `표준 설정 서명 검증에 필요한 ssh-keygen(OpenSSH)을 찾을 수 없습니다. OpenSSH 클라이언트를 설치하세요.`로 실패합니다(종료 코드 1).
+- 검증 결과를 정하는 git 설정
+  (`gpg.ssh.program`은 `ssh-keygen`의 절대 경로, 허용 목록, 빈 폐기 목록 `gpg.ssh.revocationFile`, `gpg.minTrustLevel=fully`)은
+  dkctl이 `-c`로 고정하므로 사용자 git 설정이나 `GIT_CONFIG_*` 환경변수가 바꿀 수 없습니다. 서명 전용 도우미(예: 1Password `op-ssh-sign`)를
+  `gpg.ssh.program`으로 써도 검증에는 영향이 없습니다.
+  - `ssh-keygen`은 macOS·Linux에서는 PATH에서 먼저 찾고, 없으면 git 옆의 `../usr/bin/ssh-keygen`을 씁니다.
+  - Windows에서는 Git for Windows가 함께 설치한 `<Git>\usr\bin\ssh-keygen.exe`를 먼저 쓰고, 없을 때만 PATH(예: Windows OpenSSH 클라이언트)에서 찾습니다.
+    git이 원래 실행하던 것과 같은 `ssh-keygen`입니다. Windows에 기본 설치된 OpenSSH는 버전이 낮아 git의 SSH 서명 검증에 필요한 기능이 없을 수 있습니다.
 - 허용 목록 변경은 dkctl 저장소의 `allowed_signers`를 고쳐 새 dkctl을 빌드해야 반영됩니다.
 
 ## 위험 변경 경고
@@ -155,7 +195,15 @@ git verify-commit HEAD
 sync는 이전에 받은 내용과 비교해 아래 변경을 `[보안 확인 필요]` 블록으로 사용자에게 보여 줍니다. 진행을 막지는 않습니다.
 
 - 클러스터의 `endpoint`, `certificateAuthorityData`, `accountId` 변경과 클러스터 추가
+- 클러스터 삭제(그 클러스터의 dkctl 컨텍스트 `<name>-ro`와, rw가 있었다면 `<name>-rw`가 지워집니다)
 - 플러그인과 핫키의 실행 항목(`command`, `args`, `pipes`, `inputs` 기본값, `background`, `confirm`, `dangerous`) 추가·변경
+- `k9s/config.yaml`의 `k9s.shellPod`(`image`, `command`, `args`, `namespace`, `hostPathVolume`) 추가·변경: 노드 셸이 클러스터에서 실행하는 파드입니다
+
+목록 값(`args`, `pipes`, `inputs`)은 항목마다 따옴표로 감싸 보여 줍니다(`args: ["-c", "kubectl get pod $NAME\ncurl …"]`). 줄바꿈과 제어 문자는
+`\n`처럼 이스케이프되므로 여러 줄 스크립트도 한 줄에 표시되고, 인자 경계가 드러나며, 값 안의 텍스트가 블록의 다른 항목처럼 보이지 않습니다.
+
+새 카탈로그에 클러스터가 하나도 없으면(이전에는 있었으면) 모든 dkctl 컨텍스트가 지워진다는 경고도 출력합니다.
+`--dry-run`이 아닌 sync는 성공하면 `클러스터 추가: …; 삭제: …` 한 줄로 클러스터 변화를 함께 알려 줍니다.
 
 이 변경을 포함한 커밋은 리뷰를 거치고 커밋 메시지에 이유를 적기를 권장합니다.
 
@@ -166,3 +214,9 @@ dkctl config sync --repo <로컬 체크아웃 경로> --ref <브랜치> --dry-ru
 ```
 
 `--dry-run`은 검증과 변경 요약, 위험 변경 경고만 출력하고 아무것도 바꾸지 않습니다.
+
+- git으로 받은 `--ref`의 **커밋된 내용만** 검사합니다. 로컬 체크아웃의 커밋하지 않은 수정은 보지 않으므로 먼저 커밋합니다
+  (서명을 검증하는 빌드라면 서명해서 커밋합니다).
+- 변경 요약은 이전 커밋 → 새 커밋, 저장소나 ref가 바뀌면 `repo: A → B`, `ref: x → y`, `config.yaml` 고정값이 바뀌면 그 내용,
+  추가·삭제·변경된 클러스터와 k9s 파일을 보여 줍니다. 클러스터와 k9s 파일이 그대로면 `클러스터·k9s 설정 변경 없음`을,
+  그 밖의 파일(`dkctl.yaml` 등)이 바뀌었으면 `기타 파일 변경: …`을 함께 출력합니다.
