@@ -438,4 +438,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0
 )
 
-replace github.com/derailed/k9s => github.com/ideyedi/dkctl-k9s v0.60.0-dkctl.1
+replace github.com/derailed/k9s => github.com/ideyedi/dkctl-k9s v0.60.0-dkctl.2
