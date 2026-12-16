@@ -266,6 +266,7 @@ dkctl tui version
   - k9s의 `--request-timeout`(예: `dkctl tui --request-timeout 5s`)을 주면 k9s 쪽 대기가 줄어듭니다. 다만 대기 시간이 그 값으로 정해지지는 않습니다. 측정에서 `5s`를 줬을 때 목록이 뜰 때까지 13초쯤 걸렸습니다. dkctl의 5초 인증 확인은 이 옵션과 관계없습니다.
   - `Context: n/a`가 보이거나 k9s가 오류로 끝나면 이유는 `~/.dkctl/logs/k9s/k9s.log`에 있습니다. k9s가 오류로 끝나면 dkctl이 볼 로그 경로를 함께 출력합니다.
 - **원격 셸:** SSH 원격 세션에서 색이 이상하면 `COLORTERM=truecolor`를 설정해 보세요.
+- **화면 용어:** `%CPU/R`, `PROBES(L:R:S)`, Pulses처럼 k9s만 쓰는 표기의 뜻과 kubectl 용어는 [k9s-terms.md](k9s-terms.md)에 있습니다.
 
 ## 6. kubectl config 기록 위치
 

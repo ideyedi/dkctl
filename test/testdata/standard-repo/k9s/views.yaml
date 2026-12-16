@@ -1,9 +1,65 @@
 views:
+  # Listed columns come first in this order. Unlisted ones stay, after them.
+  # NAME|S shows a wide-only column by default, NAME|H hides a column.
+  # Column names use the kubectl / API name where k9s differs.
   v1/pods:
-    sortColumn: AGE:desc
+    sortColumn: AGE:asc
     columns:
       - NAMESPACE
       - NAME
       - READY
       - STATUS
+      - RESTARTS
       - AGE
+      - "%CPU/R"
+      - "%CPU/L"
+      - "%MEM/R"
+      - "%MEM/L"
+      - "QOS CLASS:.status.qosClass"
+      - NODE
+      - QOS|H
+      - PF|H
+  v1/nodes:
+    columns:
+      - NAME
+      - STATUS
+      - "%CPU-REQ"
+      - "%MEM-REQ"
+      - "%CPU"
+      - "%MEM"
+      - PODS
+      - TAINTS
+      - 'INSTANCE-TYPE:.metadata.labels.node\.kubernetes\.io/instance-type'
+      - 'CAPACITY-TYPE:.metadata.labels | (.["karpenter.sh/capacity-type"] // .["eks.amazonaws.com/capacityType"] // "<none>") | ascii_downcase | sub("_"; "-")'
+      - VERSION
+      - AGE
+      - "KERNEL-VERSION:.status.nodeInfo.kernelVersion"
+      - "CONTAINER-RUNTIME:.status.nodeInfo.containerRuntimeVersion"
+      - ROLE|H
+      - KERNEL|H
+  apps/v1/deployments:
+    columns:
+      - NAMESPACE
+      - NAME
+      - READY
+      - UP-TO-DATE
+      - AVAILABLE
+      - AGE
+      - 'IMAGES:.spec.template.spec.containers | map(.image | split("/") | last) | join(",")'
+  batch/v1/jobs:
+    columns:
+      - NAMESPACE
+      - NAME
+      - 'STATUS:.status | [(.conditions // [])[] | select(.status == "True") | .type] as $c | if ($c | index("Complete")) then "Complete" elif ($c | index("Failed")) then "Failed" elif ($c | index("FailureTarget")) then "FailureTarget" elif ($c | index("SuccessCriteriaMet")) then "SuccessCriteriaMet" elif ($c | index("Suspended")) then "Suspended" else "Running" end'
+      - COMPLETIONS
+      - DURATION
+      - AGE
+  events.k8s.io/v1/events:
+    columns:
+      - NAMESPACE
+      - LAST SEEN
+      - TYPE
+      - REASON
+      - COUNT|S
+      - OBJECT
+      - MESSAGE

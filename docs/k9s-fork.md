@@ -12,7 +12,7 @@
 
   ```
   require github.com/derailed/k9s v0.60.0
-  replace github.com/derailed/k9s => github.com/ideyedi/dkctl-k9s v0.60.0-dkctl.1
+  replace github.com/derailed/k9s => github.com/ideyedi/dkctl-k9s v0.60.0-dkctl.2
   ```
 
   replace 대상 모듈의 go.mod가 원래 경로(`github.com/derailed/k9s`)를 선언해도 Go는 이를 허용합니다.
@@ -20,6 +20,8 @@
   git 직접 조회를 강제합니다. 포크는 공개 저장소라 토큰이 필요 없습니다.
 - Go의 `internal/` 규칙은 replace로 우회되지 않습니다. dkctl이 쓰는 기능은 모두 공개 패키지
   `github.com/derailed/k9s/cmd`에 있습니다: `ExecuteArgs`, `ValidateConfig`(P1), `SetupLogging`(P2), `SetKubectl`(P3).
+- P5~P9는 화면 표기 패치입니다(버전 헤더, 노드 requests·limits 비율, 종료 컨테이너·노드 상태, 메뉴 힌트, 플래시 이모지).
+  바뀐 표기와 k9s 용어의 뜻은 [k9s-terms.md](k9s-terms.md)에 있습니다.
 - `go install github.com/ideyedi/dkctl/cmd/dkctl@...`은 동작하지 않습니다(replace는 메인 모듈에서만 적용).
   소스 빌드(`make build`)나 snapshot 산출물을 씁니다.
 
@@ -52,7 +54,7 @@ git rev-parse 'v0.60.0^{commit}'   # 04f008ac9822ce10cac1483a45e372ae75a6208d
 ## 패치 수정 절차
 
 1. `dkctl/vX.Y.Z` 브랜치에서 해당 패치를 고칩니다. 이미 푸시한 태그가 가리키는 커밋은 재작성하지 말고, 수정 커밋을 추가합니다.
-2. `go build ./... && go test ./cmd/... ./internal/view/... ./internal/config/...`
+2. `go build ./... && go test ./cmd/... ./internal/view/... ./internal/config/... ./internal/ui/... ./internal/render/... ./internal/model/... ./internal/dao/...`
 3. `git tag -a vX.Y.Z-dkctl.N+1` 후 브랜치와 태그를 푸시합니다.
 4. dkctl: `go mod edit -replace=github.com/derailed/k9s=github.com/ideyedi/dkctl-k9s@vX.Y.Z-dkctl.N+1`,
    `go mod tidy`, `hack/versions.env` 갱신.
@@ -66,7 +68,7 @@ git fetch upstream --tags
 git switch -c dkctl/vX.Y.Z dkctl/v0.60.0
 git rebase --onto vX.Y.Z v0.60.0
 # 대안: git switch -c dkctl/vX.Y.Z vX.Y.Z && git cherry-pick v0.60.0..dkctl/v0.60.0
-go build ./... && go test ./cmd/... ./internal/view/... ./internal/config/...
+go build ./... && go test ./cmd/... ./internal/view/... ./internal/config/... ./internal/ui/... ./internal/render/... ./internal/model/... ./internal/dao/...
 git tag -a vX.Y.Z-dkctl.1 -m "k9s vX.Y.Z + dkctl patches"
 ```
 
@@ -78,11 +80,11 @@ git tag -a vX.Y.Z-dkctl.1 -m "k9s vX.Y.Z + dkctl patches"
 ## 포크 CI
 
 `.github/workflows/dkctl.yml`이 `dkctl/**` 브랜치와 `v*-dkctl.*` 태그에서 `go build ./...`와
-`go test ./cmd/... ./internal/view/... ./internal/config/...`를 실행합니다(ubuntu/macos/windows).
+`go test ./cmd/... ./internal/view/... ./internal/config/... ./internal/ui/... ./internal/render/... ./internal/model/... ./internal/dao/...`를 실행합니다(ubuntu/macos). windows는 `go build ./...`만 합니다. upstream 시험이 경로 구분자를 `/`로 가정해 windows에서 실패하기 때문이고, windows 동작은 dkctl CI가 확인합니다.
 
 ## 후속 패치 후보 (승인 필요)
 
-5.3에 따라 P1~P4 밖의 패치는 승인을 받은 뒤에만 넣습니다. 아래는 dkctl 쪽 보완만으로는 완전히 해결되지 않아
+5.3에 따라 새 패치는 승인을 받은 뒤에만 넣습니다(P5~P9는 승인을 받아 넣었습니다). 아래는 dkctl 쪽 보완만으로는 완전히 해결되지 않아
 포크 패치가 필요한 항목입니다. 지금은 dkctl이 k9s를 띄우기 전에 할 수 있는 검사로 대부분을 막고 있습니다.
 
 | 후보 | 내용 | 지금 dkctl이 하는 일 |

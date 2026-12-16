@@ -120,6 +120,19 @@ dkctl은 kubeconfig를 만들 때 AWS API를 부르지 않습니다.
 - `k9s/clusters/<cluster>/`의 파일은 그 클러스터의 ro와 rw 컨텍스트 디렉터리에 들어갑니다.
 - `rwSkin`은 rw 컨텍스트의 컨텍스트별 `config.yaml`에 `k9s.skin` 키 하나로만 들어갑니다. k9s가 그 파일에 기록하는 나머지 값(활성 namespace 등)은 보존됩니다.
 
+### 화면 설정(`views.yaml`, 스킨)
+
+dkctl 저장소의 `test/testdata/standard-repo/k9s/`가 예시입니다.
+
+- `views.yaml`의 `columns`에 적은 컬럼이 그 순서로 앞에 오고, 적지 않은 컬럼은 뒤에 남습니다.
+  `이름|H`는 숨기고, `이름|S`는 wide(Ctrl-W)에서만 보이던 컬럼을 기본으로 보여 줍니다.
+- `이름:JSONPath`는 새 컬럼입니다. 헤더 이름을 kubectl 표기로 바꿀 때는 새 컬럼을 만들고 원래 컬럼을 `|H`로 숨깁니다
+  (예: `QOS CLASS:.status.qosClass`와 `QOS|H`). 이름에는 영문·숫자·공백·`%`·`/`·`-`만 씁니다. `PORT(S)`처럼 괄호를 쓰면 빈 컬럼이 됩니다.
+- `|`가 두 번 넘게 들어가면 jq 식으로 처리합니다. jq 식은 `.`으로 시작해야 합니다(예: `.status | ...`).
+- `sortColumn: AGE:asc`는 최근에 만든 것이 위로 옵니다. 오래된 것이 위로 오게 하려면 `AGE:desc`로 바꿉니다.
+- 스킨의 `views.table.bgColor`를 `default`로 두면 표가 터미널 배경을 씁니다. `frame.status.newColor` 등 행 색은
+  `default` 대신 실제 색 이름을 씁니다. k9s가 커서 행의 배경을 행 색으로 칠하므로 `default`면 커서 행 글자가 보이지 않습니다.
+
 ### 플러그인 작성 규칙
 
 - kubectl을 부르는 플러그인은 `command: kubectl`로 씁니다. dkctl이 이것을 내장 kubectl(`dkctl kubectl`)로 바꿔 실행합니다.
